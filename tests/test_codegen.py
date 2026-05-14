@@ -86,6 +86,14 @@ def _stw(rt, displacement, ra):
     return 0x90000000 | (rt << 21) | (ra << 16) | (displacement & 0xFFFF)
 
 
+def _rlwinm(ra, rs, sh, mb, me):
+    return (21 << 26) | (rs << 21) | (ra << 16) | (sh << 11) | (mb << 6) | (me << 1)
+
+
+def _or(ra, rs, rb):
+    return (31 << 26) | (rs << 21) | (ra << 16) | (rb << 11) | (444 << 1)
+
+
 def _dcbz_l(ra, rb):
     return (4 << 26) | (ra << 16) | (rb << 11) | (1014 << 1)
 
@@ -242,6 +250,19 @@ def _locked_cache_probe_dol() -> bytes:
     return _probe_dol(text_words)
 
 
+def _rotate_mask_probe_dol() -> bytes:
+    text_words = [
+        _addis(4, 0, 0x1234),
+        _ori(4, 4, 0x5678),
+        _rlwinm(3, 4, 0, 8, 15),  # 0x00340000
+        _rlwinm(5, 4, 0, 24, 7),  # 0x12000078, wraparound mask
+        _or(3, 3, 5),
+        0x7C0803A6,  # mtlr r0
+        0x4E800020,  # blr
+    ]
+    return _probe_dol(text_words)
+
+
 class CodegenTests(unittest.TestCase):
     def test_clang_fallback_uses_release_optimization(self):
         source = inspect.getsource(build_with_clang)
@@ -268,6 +289,25 @@ class CodegenTests(unittest.TestCase):
             self.assertEqual(execute_code, 0, execute_output)
             self.assertIn("GCGlue native execution stopped", execute_output)
 
+    def test_rotate_mask_wraparound_semantics(self):
+        if shutil.which("clang++") is None:
+            self.skipTest("clang++ not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "rotate-mask"
+            dol_path = root / "assets" / "rotate-mask.dol"
+            dol_path.parent.mkdir(parents=True)
+            dol_path.write_bytes(_rotate_mask_probe_dol())
+            config_path = create_project(root, "Rotate Mask", input_file=dol_path)
+            config = load_config(config_path)
+            report = generate(config)
+            self.assertTrue(report.ok, report.to_dict())
+            binary, _ = build_with_clang(config)
+            code, output = run_binary(binary, ["--execute", "--max-steps=16"])
+
+            self.assertEqual(code, 0, output)
+            self.assertIn("r3=0x12340078", output)
+
     def test_runtime_config_is_generated_from_toml(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "runtime-config"
@@ -275,9 +315,11 @@ class CodegenTests(unittest.TestCase):
             config_path.write_text(
                 config_path.read_text()
                 .replace("mem1_size = 25165824", "mem1_size = 12582912")
-                .replace("aram_size = 16777216", "aram_size = 33554432")
+                .replace("aram_size = 16777216", "aram_size = 67108864")
                 .replace("headless = true", "headless = false")
                 .replace("memory_card_slot_a = false", "memory_card_slot_a = true")
+                .replace("gx_fifo_capture_limit = 8388608", "gx_fifo_capture_limit = 67108864")
+                .replace("gx_latest_frame_stride = 1", "gx_latest_frame_stride = 3")
             )
             config = load_config(config_path)
 
@@ -288,10 +330,14 @@ class CodegenTests(unittest.TestCase):
             manifest = (root / "generated" / "manifest.json").read_text()
             main = (root / "src" / "main.cpp").read_text()
             self.assertIn("config.mem1_size = 12582912u;", imports)
-            self.assertIn("config.aram_size = 33554432u;", imports)
+            self.assertIn("config.aram_size = 67108864u;", imports)
             self.assertIn("config.headless = false;", imports)
             self.assertIn("config.memory_card_slot_a = true;", imports)
-            self.assertIn('"aram_size": 33554432', manifest)
+            self.assertIn("config.gx_fifo_capture_limit = 67108864u;", imports)
+            self.assertIn("config.gx_latest_frame_stride = 3u;", imports)
+            self.assertIn('"aram_size": 67108864', manifest)
+            self.assertIn('"gx_fifo_capture_limit": 67108864', manifest)
+            self.assertIn('"gx_latest_frame_stride": 3', manifest)
             self.assertIn("DefaultRuntimeConfig()", main)
 
     def test_runtime_config_is_validated(self):
@@ -313,6 +359,12 @@ class CodegenTests(unittest.TestCase):
             self.assertFalse(report.ok, report.to_dict())
             self.assertIn("runtime.config", codes)
 
+            config_path.write_text(original.replace("gx_latest_frame_stride = 1", "gx_latest_frame_stride = 0"))
+            report = validate_config(load_config(config_path))
+            codes = {issue.code for issue in report.issues}
+            self.assertFalse(report.ok, report.to_dict())
+            self.assertIn("runtime.gx_latest_frame_stride", codes)
+
     def test_project_readme_documents_native_iteration_surface(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "readme app with spaces"
@@ -324,8 +376,11 @@ class CodegenTests(unittest.TestCase):
             self.assertIn(f"python3 -m gcglue play {config_arg} --no-codegen", readme)
             self.assertIn(f"python3 -m gcglue execute {config_arg} --no-codegen", readme)
             self.assertIn("python3 -m gcglue replay-gx", readme)
+            self.assertIn("--branch-trace", readme)
             self.assertIn("DefaultRuntimeConfig()", readme)
             self.assertIn("memory_card_slot_a", readme)
+            self.assertIn("gx_fifo_capture_limit", readme)
+            self.assertIn("gx_latest_frame_stride", readme)
             self.assertIn("http://127.0.0.1:8765", readme)
             self.assertIn("I`/`J`/`K`/`L`", readme)
             self.assertIn("/status.json", readme)
@@ -340,10 +395,29 @@ class CodegenTests(unittest.TestCase):
         self.assertIn("KeyI') return 'CUp'", PLAY_HTML)
         self.assertIn("buttons |= 0x0040", PLAY_HTML)
         self.assertIn("substickX", PLAY_HTML)
-        self.assertIn("setInterval(refresh, 50)", PLAY_HTML)
+        self.assertIn("setInterval(refresh, 33)", PLAY_HTML)
         self.assertIn("setInterval(refreshStatus, 1000)", PLAY_HTML)
         self.assertIn("native frame age", PLAY_HTML)
+        self.assertIn("status.title = 'native frame age '", PLAY_HTML)
         self.assertIn("observed_frame_rate", PLAY_HTML)
+
+    def test_play_uses_generated_runtime_fifo_limit_unless_overridden(self):
+        cli_source = (Path(__file__).resolve().parents[1] / "gcglue" / "cli.py").read_text()
+
+        self.assertIn('play.add_argument("--gx-fifo-limit")', cli_source)
+        self.assertNotIn('play.add_argument("--gx-fifo-limit", default="8388608")', cli_source)
+        self.assertIn('if args.gx_fifo_limit:', cli_source)
+        self.assertIn('play.add_argument("--gx-latest-frame-stride"', cli_source)
+
+    def test_latest_preview_can_skip_intermediate_frames(self):
+        ppc_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "ppc.cpp").read_text()
+
+        self.assertIn("gx_latest_frame_seen_count", ppc_source)
+        self.assertIn("config_.gx_latest_frame_stride", ppc_source)
+        self.assertIn("should_render_latest_frame", ppc_source)
+        self.assertIn("needs_full_frame_packet", ppc_source)
+        self.assertIn("skipped_preview=1", ppc_source)
+        self.assertIn("should_render_latest_frame && last_gx_frame_primitives != 0", ppc_source)
 
     def test_tev_output_uses_final_stage_destination_registers(self):
         ppc_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "ppc.cpp").read_text()
@@ -355,30 +429,224 @@ class CodegenTests(unittest.TestCase):
 
     def test_live_latest_preview_skips_diagnostic_probe_collection(self):
         ppc_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "ppc.cpp").read_text()
+        app_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "app.cpp").read_text()
+        cli_source = (Path(__file__).resolve().parents[1] / "gcglue" / "cli.py").read_text()
+        runtime_header = (
+            Path(__file__).resolve().parents[1] / "runtime" / "include" / "gcglue" / "runtime.hpp"
+        ).read_text()
 
         self.assertIn("bool fast_preview = false", ppc_source)
         self.assertIn("const bool collect_diagnostics = !fast_preview", ppc_source)
+        self.assertIn("const bool capture_wire_segments = force_wire_overlay || !fast_preview", ppc_source)
+        self.assertIn("triangles.reserve(estimated_triangles)", ppc_source)
+        self.assertIn("render_events.reserve(estimated_triangles + 256u)", ppc_source)
+        self.assertIn("segments.reserve(std::min<std::size_t>(300000u, estimated_triangles * 3u))", ppc_source)
+        self.assertIn("GxWireTriangle& triangle = triangles.emplace_back()", ppc_source)
+        self.assertNotIn("triangles.push_back(triangle)", ppc_source)
+        self.assertIn("const auto& triangle = triangles[event.triangle_index]", ppc_source)
+        self.assertNotIn("event.triangle = triangle", ppc_source)
+        self.assertIn("struct GxScissorRangeList", ppc_source)
+        self.assertIn("std::array<GxScissorRange, 9>", ppc_source)
+        self.assertNotIn("std::vector<GxScissorRange> ComputeGxScissorRanges", ppc_source)
+        self.assertIn("tlut_slots, capture_wire_segments", ppc_source)
+        self.assertIn("force_wire_overlay || (!fast_preview && triangles.empty())", ppc_source)
+        self.assertIn("if (!fast_preview && !needs_fallback_projection)", ppc_source)
+        self.assertIn("if (needs_fallback_projection)", ppc_source)
+        self.assertIn("force_wire_overlay || (!fast_preview && filled_triangles < 8)", ppc_source)
+        self.assertIn("if (fast_preview)", ppc_source)
+        self.assertIn("message.clear()", ppc_source)
         self.assertIn("false, true))", ppc_source)
         self.assertIn("latest_temp_path += \".tmp\"", ppc_source)
         self.assertIn("std::filesystem::rename(latest_temp_path, latest_path)", ppc_source)
+        self.assertIn("bool fast_preview = false", runtime_header)
+        self.assertIn("replay_gx_fast_preview", app_source)
+        self.assertIn("--replay-gx-fast-preview", app_source)
+        self.assertIn('replay_gx.add_argument("--fast-preview"', cli_source)
+
+    def test_live_pad0_state_poll_reuses_unchanged_file_mtime(self):
+        ppc_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "ppc.cpp").read_text()
+
+        self.assertIn("std::filesystem::file_time_type pad0_state_file_last_mtime{}", ppc_source)
+        self.assertIn("bool pad0_state_file_has_mtime = false", ppc_source)
+        self.assertIn("std::error_code mtime_error", ppc_source)
+        self.assertIn("std::filesystem::last_write_time(config_.pad0_state_path, mtime_error)", ppc_source)
+        self.assertIn(
+            "if (pad0_state_file_has_mtime && pad0_state_file_mtime == pad0_state_file_last_mtime)",
+            ppc_source,
+        )
+
+    def test_live_preview_uses_direct_ppm_writer(self):
+        ppc_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "ppc.cpp").read_text()
+
+        self.assertIn("bool WriteRgbPpmFile", ppc_source)
+        self.assertIn("std::fwrite(pixels.data(), 1u, pixels.size(), out)", ppc_source)
+        self.assertIn("WriteRgbPpmFile(path, kWidth, kHeight, pixels, &message)", ppc_source)
+        self.assertNotIn("std::ofstream out(path, std::ios::binary)", ppc_source)
+
+    def test_gx_texture_clamp_avoids_per_texel_nextafter(self):
+        ppc_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "ppc.cpp").read_text()
+
+        self.assertIn("constexpr float kGxTexCoordClampMax = 0.9999999403953552f", ppc_source)
+        self.assertIn("std::clamp(value, 0.0f, kGxTexCoordClampMax)", ppc_source)
+        self.assertNotIn("std::nextafter(1.0f, 0.0f)", ppc_source)
+
+    def test_linear_texture_filtering_samples_integer_texels_directly(self):
+        ppc_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "ppc.cpp").read_text()
+
+        self.assertIn("bool SampleGxTexturePixel", ppc_source)
+        self.assertIn("std::uint32_t WrapGxTexturePixel", ppc_source)
+        self.assertIn("WrapGxTexturePixel(x, level_width, wrap_s & 3u)", ppc_source)
+        self.assertIn("SampleGxTexturePixelCached(\n              memory, level_base, level_width, level_height", ppc_source)
+        self.assertIn("return SampleGxTexturePixel(memory, base, width, height, format, x, y", ppc_source)
+
+    def test_live_gx_texture_samples_are_cached_per_frame(self):
+        ppc_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "ppc.cpp").read_text()
+
+        self.assertIn("class GxTextureSampleCache", ppc_source)
+        self.assertIn("GxTextureSampleCache texture_sample_cache", ppc_source)
+        self.assertIn("SampleGxTexturePixelCached", ppc_source)
+        self.assertIn("std::size_t slot = 0;", ppc_source)
+        self.assertIn("cache->Lookup(key, sample, &slot)", ppc_source)
+        self.assertIn("cache->StoreAtIndex(slot, key, sample)", ppc_source)
+        self.assertIn("GxTextureMipCacheEntry", ppc_source)
+        self.assertIn("cache->ResolveMip(memory, base_address, base_width, base_height", ppc_source)
+        self.assertIn("PowerOfTwoMask(entries_.size())", ppc_source)
+        self.assertIn("&texture_sample_cache", ppc_source)
+
+    def test_fast_preview_defers_tev_fallback_texture_samples(self):
+        ppc_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "ppc.cpp").read_text()
+
+        self.assertIn("const auto sample_fallback_texture = [&]()", ppc_source)
+        self.assertIn("const auto sample_legacy_texture = [&]()", ppc_source)
+        self.assertIn("if (!tev_configured || collect_diagnostics)", ppc_source)
+        self.assertIn("if (allow_texture_fallback)", ppc_source)
+        self.assertIn("(void)sample_legacy_texture();", ppc_source)
+        self.assertIn("(void)sample_fallback_texture();", ppc_source)
 
     def test_memory_multibyte_accesses_use_direct_mapped_ranges(self):
+        memory_header = (
+            Path(__file__).resolve().parents[1] / "runtime" / "include" / "gcglue" / "memory.hpp"
+        ).read_text()
         memory_source = (
             Path(__file__).resolve().parents[1] / "runtime" / "src" / "memory.cpp"
         ).read_text()
+        ppc_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "ppc.cpp").read_text()
 
+        self.assertIn("mutable_mem1_data()", memory_header)
+        self.assertIn("mutable_aram_data()", memory_header)
         self.assertIn("Mem1Offset(address, 4)", memory_source)
         self.assertIn("AramOffset(address, 4)", memory_source)
         self.assertIn("Mem1Offset(address, 8)", memory_source)
+        self.assertIn("bool Memory::TryRead32", memory_source)
+        self.assertIn("std::uint8_t* const mem1_data = memory_.mutable_mem1_data()", ppc_source)
+        self.assertIn("const auto MappedPointer", ppc_source)
+        self.assertIn("ReadBe32Mapped(memory_data)", ppc_source)
+        self.assertIn("WriteBe32Mapped(memory_data, value)", ppc_source)
+        self.assertIn("memory.TryRead16(block_address, c0)", ppc_source)
+        self.assertIn("memory.TryRead8(offset, value)", ppc_source)
+        self.assertIn("memory.TryRead16(ar, ar_pair)", ppc_source)
+        self.assertIn("memory.TryRead32(address, yuyv)", ppc_source)
         self.assertIn("std::out_of_range(RangeMessage(\"memory read32\", address, 4))", memory_source)
+
+    def test_mmio_multibyte_accesses_use_direct_device_ranges(self):
+        mmio_source = (
+            Path(__file__).resolve().parents[1] / "runtime" / "src" / "mmio.cpp"
+        ).read_text()
+
+        self.assertIn("ReadDevice8(*device, offset + 3u)", mmio_source)
+        self.assertIn("ContainsDeviceRange(*device, offset, 4)", mmio_source)
+        self.assertIn("device->registers[offset + 3u]", mmio_source)
+        self.assertIn("switch (device.kind)", mmio_source)
+        self.assertIn("KindForName(name)", mmio_source)
+        self.assertNotIn("static_cast<std::uint32_t>(Read8(address)) << 24", mmio_source)
 
     def test_branch_trace_defers_hex_formatting_until_summary(self):
         ppc_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "ppc.cpp").read_text()
+        runtime_header = (
+            Path(__file__).resolve().parents[1] / "runtime" / "include" / "gcglue" / "runtime.hpp"
+        ).read_text()
+        app_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "app.cpp").read_text()
+        cli_source = (Path(__file__).resolve().parents[1] / "gcglue" / "cli.py").read_text()
 
         self.assertIn("struct BranchTraceEntry", ppc_source)
         self.assertIn("std::deque<BranchTraceEntry> branch_trace", ppc_source)
+        self.assertIn("const bool branch_trace_enabled = config_.branch_trace", ppc_source)
+        self.assertIn("if (!branch_trace_enabled)", ppc_source)
         self.assertIn("const BranchTraceEntry entry{kind, from, to, state.lr, state.ctr}", ppc_source)
         self.assertIn("SameBranchTraceEntry(branch_trace.back(), entry)", ppc_source)
+        self.assertIn("bool branch_trace = false", runtime_header)
+        self.assertIn('arg == "--branch-trace"', app_source)
+        self.assertIn('execute.add_argument("--branch-trace"', cli_source)
+        self.assertIn('play.add_argument("--branch-trace"', cli_source)
+
+    def test_runtime_diagnostic_events_are_event_log_only(self):
+        ppc_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "ppc.cpp").read_text()
+        runtime_header = (
+            Path(__file__).resolve().parents[1] / "runtime" / "include" / "gcglue" / "runtime.hpp"
+        ).read_text()
+        app_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "app.cpp").read_text()
+        runtime_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "runtime.cpp").read_text()
+
+        self.assertIn("bool collect_events = true", runtime_header)
+        self.assertIn("bool diagnostic_events = false", runtime_header)
+        self.assertIn("config_.collect_events = event_log", app_source)
+        self.assertIn("config_.diagnostic_events = event_log", app_source)
+        self.assertIn("if (!config_.collect_events)", runtime_source)
+        self.assertIn("const bool diagnostic_events = config_.diagnostic_events", ppc_source)
+        self.assertIn("if (!diagnostic_events || log_count >= 96u)", ppc_source)
+        self.assertIn("if (!diagnostic_events || strikers_scene_queue_log_count >= 128u)", ppc_source)
+        self.assertIn("if (diagnostic_events && (state.instructions & 0x3FFu) == 0)", ppc_source)
+
+        scene_update_block = ppc_source.split(
+            "if (is_strikers_image && pc == 0x8020D68Cu)", 1
+        )[1].split("if (diagnostic_events && is_strikers_image && pc == 0x8020D69Cu)", 1)[0]
+        self.assertIn("ActivateStrikersMainMenuAfterNoCard();", scene_update_block)
+        self.assertIn("if (diagnostic_events)", scene_update_block)
+        self.assertLess(
+            scene_update_block.index("ActivateStrikersMainMenuAfterNoCard();"),
+            scene_update_block.index("if (diagnostic_events)"),
+        )
+
+        texture_cache_block = ppc_source.split(
+            "if (is_strikers_image && pc == 0x8020BCC0u)", 1
+        )[1].split("if (diagnostic_events && is_strikers_image && pc == 0x8020BDDCu)", 1)[0]
+        self.assertIn(
+            "if (diagnostic_events && strikers_fe_texture_cache_log_count < 48u)",
+            texture_cache_block,
+        )
+        self.assertIn("hle-strikers-fe-texture-cache-empty", texture_cache_block)
+        self.assertIn("state.pc = 0x8020BCD8u;", texture_cache_block)
+
+    def test_rotate_mask_helper_is_constant_time(self):
+        ppc_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "ppc.cpp").read_text()
+        helper = ppc_source.split("std::uint32_t MaskMbMe", 1)[1].split("void SetCrBit", 1)[0]
+
+        self.assertIn("begin_mask", helper)
+        self.assertIn("end_mask", helper)
+        self.assertNotIn("for (", helper)
+
+    def test_strikers_overflow_allocator_reuses_freed_blocks(self):
+        ppc_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "ppc.cpp").read_text()
+
+        self.assertIn("struct StrikersOverflowFreeBlock", ppc_source)
+        self.assertIn("std::vector<StrikersOverflowFreeBlock> strikers_overflow_free_blocks", ppc_source)
+        self.assertIn("reused Strikers overflow allocation", ppc_source)
+        self.assertIn("recycled Strikers overflow free ptr", ppc_source)
+        self.assertIn("StrikersOverflowFreeBlock{state.gpr[4], size}", ppc_source)
+        self.assertIn("remaining = std::max(remaining, block.size)", ppc_source)
+
+    def test_instruction_fetch_uses_single_mem1_read_guard(self):
+        ppc_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "ppc.cpp").read_text()
+        execute_loop = ppc_source.split("ExecutionResult result;", 1)[1].split(
+            "const std::uint32_t opcode = word >> 26;", 1
+        )[0]
+
+        self.assertIn("std::uint32_t word = 0", execute_loop)
+        self.assertIn("bool instruction_is_mem1 = false", execute_loop)
+        self.assertIn("MappedPointer(pc, 4, &instruction_is_mem1)", execute_loop)
+        self.assertIn("word = ReadBe32Mapped(instruction_data)", execute_loop)
+        self.assertNotIn("memory_.ContainsMem1Range(state.pc, 4)", execute_loop)
+        self.assertNotIn("Read32(pc)", execute_loop)
 
     def test_dvd_mmio_and_scheduler_use_runtime_services(self):
         ppc_source = (Path(__file__).resolve().parents[1] / "runtime" / "src" / "ppc.cpp").read_text()
@@ -392,7 +660,9 @@ class CodegenTests(unittest.TestCase):
         self.assertIn("kPiInterruptCauseExi | kPiInterruptCauseDsp", ppc_source)
         self.assertIn("RaiseProcessorInterrupt(kPiInterruptCauseDi)", ppc_source)
         self.assertIn("kPiInterruptCauseRegister = 0xCC003000u", ppc_source)
-        self.assertIn("mmio_.Write32(address, mmio_.Read32(address) & ~value)", ppc_source)
+        self.assertIn("MmioDevice* pi_interrupt_device", ppc_source)
+        self.assertIn("ReadPiRegister(kPiInterruptCauseRegister)", ppc_source)
+        self.assertIn("WritePiRegister(address, ReadPiRegister(address) & ~value)", ppc_source)
         self.assertIn("kPiFifoBaseRegister", ppc_source)
         self.assertIn("value & 0xFFFFFFE0u", ppc_source)
         self.assertIn("kPeControlRegister = 0xCC00100Au", ppc_source)
@@ -446,6 +716,11 @@ class CodegenTests(unittest.TestCase):
         self.assertIn("state.srr0 = return_pc", ppc_source)
         self.assertIn("state.srr1 = state.msr & kPpcExceptionSavedMsrMask", ppc_source)
         self.assertIn("external-interrupt", ppc_source)
+        external_check = ppc_source.split("if (kDeliverProcessorExternalInterrupts", 1)[1].split(
+            "if (state.pc == 0)", 1
+        )[0]
+        self.assertNotIn("mmio_.Find(kPiInterruptCauseRegister)", external_check)
+        self.assertNotIn("mmio_.Read32(kPiInterruptCauseRegister)", external_check)
         self.assertIn("0x20060526u", ppc_source)
         self.assertIn("CompleteDvdMmioCommand", ppc_source)
         self.assertIn("pending_callbacks.front().fire_at", ppc_source)

@@ -39,12 +39,16 @@ def validate_config(config: Dict[str, object]) -> Report:
             report.error("runtime.mem1_size", "MEM1 size must be greater than zero")
         if runtime["aram_size"] == 0:
             report.warn("runtime.aram_size", "ARAM size is zero; games that use ARAM will fail")
+        if runtime["gx_latest_frame_stride"] == 0:
+            report.error("runtime.gx_latest_frame_stride", "Latest-frame stride must be greater than zero")
         report.info(
             "runtime.config",
             "Loaded runtime defaults",
             (
                 f"mem1_size={runtime['mem1_size']} aram_size={runtime['aram_size']} "
-                f"headless={runtime['headless']} memory_card_slot_a={runtime['memory_card_slot_a']}"
+                f"headless={runtime['headless']} memory_card_slot_a={runtime['memory_card_slot_a']} "
+                f"gx_fifo_capture_limit={runtime['gx_fifo_capture_limit']} "
+                f"gx_latest_frame_stride={runtime['gx_latest_frame_stride']}"
             ),
         )
     except Exception as exc:

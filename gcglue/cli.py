@@ -133,6 +133,8 @@ def cmd_execute(args: argparse.Namespace) -> int:
             app_args.append("--event-log")
         if args.trace_mmio:
             app_args.append("--trace-mmio")
+        if args.branch_trace:
+            app_args.append("--branch-trace")
         if args.dump_gx_fifo:
             app_args.append(f"--dump-gx-fifo={args.dump_gx_fifo}")
         if args.dump_gx_wireframe:
@@ -153,6 +155,8 @@ def cmd_execute(args: argparse.Namespace) -> int:
             app_args.append(f"--gx-frame-start={args.gx_frame_start}")
         if args.gx_fifo_limit:
             app_args.append(f"--gx-fifo-limit={args.gx_fifo_limit}")
+        if args.gx_latest_frame_stride:
+            app_args.append(f"--gx-latest-frame-stride={args.gx_latest_frame_stride}")
         if args.gx_dump_all:
             app_args.append("--gx-dump-all")
         if args.pad0_buttons:
@@ -200,10 +204,14 @@ def cmd_replay_gx(args: argparse.Namespace) -> int:
         ]
         if args.event_log:
             app_args.append("--event-log")
+        if args.branch_trace:
+            app_args.append("--branch-trace")
         if args.background:
             app_args.append(f"--replay-gx-background={Path(args.background).resolve()}")
         if args.wire:
             app_args.append("--replay-gx-wire")
+        if args.fast_preview:
+            app_args.append("--replay-gx-fast-preview")
         if args.dump_gx_textures:
             app_args.append(f"--dump-gx-textures={args.dump_gx_textures}")
         if args.mem1_size:
@@ -469,7 +477,7 @@ PLAY_HTML = """<!doctype html>
             status.textContent = 'runner stopped';
           } else if (info.latest_frame && info.latest_frame.exists) {
             const fps = info.latest_frame.observed_frame_rate || 0;
-            status.textContent = 'native frame age ' + info.latest_frame.age_seconds.toFixed(1) +
+            status.title = 'native frame age ' + info.latest_frame.age_seconds.toFixed(1) +
               's observed ' + fps.toFixed(2) + ' fps';
           }
         }
@@ -481,7 +489,7 @@ PLAY_HTML = """<!doctype html>
     }
     sendPad();
     requestAnimationFrame(pollGamepad);
-    setInterval(refresh, 50);
+    setInterval(refresh, 33);
     setInterval(refreshStatus, 1000);
     refresh();
     refreshStatus();
@@ -531,8 +539,12 @@ def cmd_play(args: argparse.Namespace) -> int:
     ]
     if args.event_log:
         app_args.append("--event-log")
+    if args.branch_trace:
+        app_args.append("--branch-trace")
     if args.gx_fifo_limit:
         app_args.append(f"--gx-fifo-limit={args.gx_fifo_limit}")
+    if args.gx_latest_frame_stride:
+        app_args.append(f"--gx-latest-frame-stride={args.gx_latest_frame_stride}")
     if args.gx_frame_start is not None:
         app_args.append(f"--gx-frame-start={args.gx_frame_start}")
     if args.pad0_script:
@@ -816,6 +828,7 @@ def build_parser() -> argparse.ArgumentParser:
     execute.add_argument("--json", action="store_true")
     execute.add_argument("--event-log", action="store_true")
     execute.add_argument("--trace-mmio", action="store_true")
+    execute.add_argument("--branch-trace", action="store_true", help="Record a compact branch history in stop/error summaries")
     execute.add_argument("--dump-gx-fifo")
     execute.add_argument("--dump-gx-wireframe")
     execute.add_argument("--dump-gx-frames", help="Directory for bounded per-frame GX preview PPMs")
@@ -826,6 +839,7 @@ def build_parser() -> argparse.ArgumentParser:
     execute.add_argument("--gx-frame-limit", type=int, help="Maximum frame previews/FIFO sidecars to write")
     execute.add_argument("--gx-frame-start", type=int, help="Instruction count before --dump-gx-frames starts writing previews")
     execute.add_argument("--gx-fifo-limit")
+    execute.add_argument("--gx-latest-frame-stride", help="Render only every Nth --dump-gx-latest frame")
     execute.add_argument("--gx-dump-all", action="store_true", help="Dump the whole captured GX stream instead of the current/best frame")
     execute.add_argument("--pad0-buttons", help="Hex/decimal GameCube pad0 button mask, e.g. 0x0100 for A")
     execute.add_argument("--pad0-state-file", help="Read a hex/decimal GameCube pad0 button mask from this file while running")
@@ -849,11 +863,13 @@ def build_parser() -> argparse.ArgumentParser:
     replay_gx.add_argument("--force", action="store_true")
     replay_gx.add_argument("--json", action="store_true")
     replay_gx.add_argument("--event-log", action="store_true")
+    replay_gx.add_argument("--branch-trace", action="store_true", help="Record a compact branch history in stop/error summaries")
     replay_gx.add_argument("--mem1-size")
     replay_gx.add_argument("--aram-size")
     replay_gx.add_argument("--memory", help="Matching .gcmem.bin MEM1/ARAM snapshot for textured replay")
     replay_gx.add_argument("--background", help="Previous 640x480 P6 PPM preview to seed carried framebuffer state")
     replay_gx.add_argument("--wire", action="store_true", help="Force diagnostic wire overlay during replay")
+    replay_gx.add_argument("--fast-preview", action="store_true", help="Use the same lean preview path as live latest-frame rendering")
     replay_gx.add_argument("--dump-gx-textures", help="Directory for replay texture-source previews")
     replay_gx.set_defaults(func=cmd_replay_gx)
 
@@ -864,10 +880,12 @@ def build_parser() -> argparse.ArgumentParser:
     play.add_argument("--force", action="store_true")
     play.add_argument("--json", action="store_true")
     play.add_argument("--event-log", action="store_true")
+    play.add_argument("--branch-trace", action="store_true", help="Record a compact branch history in stop/error summaries")
     play.add_argument("--live-dir", help="Directory for live frame, pad state, and runtime log files")
     play.add_argument("--port", type=int, default=8765)
     play.add_argument("--gx-frame-start", type=int)
-    play.add_argument("--gx-fifo-limit", default="8388608")
+    play.add_argument("--gx-fifo-limit")
+    play.add_argument("--gx-latest-frame-stride", help="Render only every Nth live latest frame")
     play.add_argument(
         "--pad0-script",
         help="Comma-separated start:end:mask[:stick_x:stick_y[:substick_x:substick_y]] input windows",

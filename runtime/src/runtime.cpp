@@ -132,6 +132,9 @@ RuntimeProbeResult Runtime::LaunchProbe(const ImageDefinition& image) const {
 }
 
 void Runtime::Log(std::string event) {
+  if (!config_.collect_events) {
+    return;
+  }
   events_.push_back(std::move(event));
 }
 

@@ -138,6 +138,10 @@ def runtime_config_values(config: Dict[str, Any]) -> Dict[str, Any]:
         "aram_size": _parse_runtime_uint(config, "aram_size", 16 * 1024 * 1024),
         "headless": _parse_runtime_bool(config, "headless", True),
         "memory_card_slot_a": _parse_runtime_bool(config, "memory_card_slot_a", False),
+        "gx_fifo_capture_limit": _parse_runtime_uint(
+            config, "gx_fifo_capture_limit", 8 * 1024 * 1024
+        ),
+        "gx_latest_frame_stride": _parse_runtime_uint(config, "gx_latest_frame_stride", 1),
     }
 
 
@@ -187,4 +191,6 @@ mem1_size = 25165824
 aram_size = 16777216
 headless = true
 memory_card_slot_a = false
+gx_fifo_capture_limit = 8388608
+gx_latest_frame_stride = 1
 '''

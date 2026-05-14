@@ -27,6 +27,10 @@ class Memory {
 
   std::uint32_t mem1_size() const { return static_cast<std::uint32_t>(mem1_.size()); }
   std::uint32_t aram_size() const { return static_cast<std::uint32_t>(aram_.size()); }
+  const std::uint8_t* mem1_data() const { return mem1_.data(); }
+  std::uint8_t* mutable_mem1_data() { return mem1_.data(); }
+  const std::uint8_t* aram_data() const { return aram_.data(); }
+  std::uint8_t* mutable_aram_data() { return aram_.data(); }
 
   std::optional<std::uint32_t> Mem1Offset(std::uint32_t address, std::size_t size = 1) const;
   std::optional<std::uint32_t> AramOffset(std::uint32_t address, std::size_t size = 1) const;
@@ -38,6 +42,12 @@ class Memory {
   std::uint16_t Read16(std::uint32_t address) const;
   std::uint32_t Read32(std::uint32_t address) const;
   std::uint64_t Read64(std::uint32_t address) const;
+  bool TryRead8(std::uint32_t address, std::uint8_t& out,
+                bool* is_mem1 = nullptr) const;
+  bool TryRead16(std::uint32_t address, std::uint16_t& out,
+                 bool* is_mem1 = nullptr) const;
+  bool TryRead32(std::uint32_t address, std::uint32_t& out,
+                 bool* is_mem1 = nullptr) const;
   void Write8(std::uint32_t address, std::uint8_t value);
   void Write16(std::uint32_t address, std::uint16_t value);
   void Write32(std::uint32_t address, std::uint32_t value);

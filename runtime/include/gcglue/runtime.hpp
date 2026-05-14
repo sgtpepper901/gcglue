@@ -29,6 +29,9 @@ struct RuntimeConfig {
   bool headless = true;
   bool memory_card_slot_a = false;
   bool trace_mmio = false;
+  bool branch_trace = false;
+  bool collect_events = true;
+  bool diagnostic_events = false;
   std::string gx_fifo_dump_path;
   std::string gx_wireframe_dump_path;
   std::string gx_frames_dir;
@@ -38,7 +41,8 @@ struct RuntimeConfig {
   std::string gx_latest_frame_path;
   std::string memory_snapshot_load_path;
   std::string pad0_state_path;
-  std::uint32_t gx_fifo_capture_limit = 1024u * 1024u;
+  std::uint32_t gx_fifo_capture_limit = 8u * 1024u * 1024u;
+  std::uint32_t gx_latest_frame_stride = 1;
   std::uint32_t gx_frame_dump_limit = 16;
   std::uint64_t gx_frame_start_instruction = 0;
   bool gx_fifo_dump_all = false;
@@ -70,7 +74,9 @@ class Runtime {
   bool RenderGxFifoPreview(const std::vector<std::uint8_t>& fifo,
                            const std::string& output_path,
                            const std::vector<std::uint32_t>* background_argb = nullptr,
-                           bool force_wire_overlay = false);
+                           bool force_wire_overlay = false,
+                           bool fast_preview = false,
+                           const std::string& texture_dump_dir = "");
   const std::vector<std::string>& events() const { return events_; }
 
  private:

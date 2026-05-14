@@ -78,7 +78,7 @@ python3 -m gcglue execute "Super Mario Strikers/gcglue-strikers/gcglue.toml" --n
 - To run the current native live viewer/control surface for Strikers, use:
 
 ```sh
-python3 -m gcglue play "Super Mario Strikers/gcglue-strikers/gcglue.toml" --no-codegen --event-log --aram-size 33554432 --gx-fifo-limit 16777216
+python3 -m gcglue play "Super Mario Strikers/gcglue-strikers/gcglue.toml" --no-codegen
 ```
 
 Open the printed local URL. Arrow keys drive the D-pad/left stick, Enter/Space/Z
@@ -89,23 +89,27 @@ native runner PID/exit state, current pad state, runtime log size, and latest
 frame size/age/SHA-256 for quick live-session verification. It also reports an
 observed frame count and fresh-frame rate for visual changes, plus write
 count/rate for repeated redraws, so stale native sessions are visible.
+Strikers' generated defaults now carry the required ARAM, Slot A memory card,
+GX FIFO capture, and latest-frame stride settings. Branch history recording is
+off by default for speed; add `--branch-trace` only when debugging a stop path.
 
-- A current Strikers visible-output/input probe is:
+- A current Strikers active-match probe using generated defaults is:
 
 ```sh
-python3 -m gcglue execute "Super Mario Strikers/gcglue-strikers/gcglue.toml" --no-codegen --max-steps 700000000 --event-log --trace-mmio --aram-size 33554432 --pad0-script=250000000:420000000:0x0100 --gx-fifo-limit 1048576
+SCRIPT=$(cat "Super Mario Strikers/gcglue-strikers/build/memcard-match-1600m/pad0-script.txt")
+python3 -m gcglue execute "Super Mario Strikers/gcglue-strikers/gcglue.toml" --no-codegen --max-steps 1600000000 --event-log --pad0-script "$SCRIPT" --dump-gx-latest "Super Mario Strikers/gcglue-strikers/build/current-active-match/latest.ppm"
 ```
 
 - To reproduce the known native health-and-safety preview artifact, use whole-stream GX capture:
 
 ```sh
-python3 -m gcglue execute "Super Mario Strikers/gcglue-strikers/gcglue.toml" --no-codegen --max-steps 300000000 --event-log --aram-size 33554432 --gx-fifo-limit 8388608 --gx-dump-all --dump-gx-wireframe "Super Mario Strikers/gcglue-strikers/build/clang/strikers-health-preview.ppm"
+python3 -m gcglue execute "Super Mario Strikers/gcglue-strikers/gcglue.toml" --no-codegen --max-steps 300000000 --event-log --gx-dump-all --dump-gx-wireframe "Super Mario Strikers/gcglue-strikers/build/clang/strikers-health-preview.ppm"
 ```
 
 - For expensive match-scene renderer debugging, `--dump-gx-frame-fifos DIR` writes bounded per-frame GX FIFO sidecars next to frame previews so the exact captured packet stream can be inspected or replayed without treating a full boot path as the only artifact. `--dump-gx-frame-memory DIR` writes matching MEM1/ARAM snapshots as `frame_000000.gcmem.bin`, and `--dump-gx-textures DIR` writes decoded previews for the brightest texture sources in each preview frame:
 
 ```sh
-python3 -m gcglue execute "Super Mario Strikers/gcglue-strikers/gcglue.toml" --no-codegen --max-steps 1700000000 --event-log --aram-size 33554432 --gx-fifo-limit 16777216 --gx-frame-start 1680000000 --gx-frame-limit 4 --dump-gx-frames "Super Mario Strikers/gcglue-strikers/build/match-debug/frames" --dump-gx-frame-fifos "Super Mario Strikers/gcglue-strikers/build/match-debug/fifos" --dump-gx-frame-memory "Super Mario Strikers/gcglue-strikers/build/match-debug/memory" --dump-gx-textures "Super Mario Strikers/gcglue-strikers/build/match-debug/textures"
+python3 -m gcglue execute "Super Mario Strikers/gcglue-strikers/gcglue.toml" --no-codegen --max-steps 1700000000 --event-log --gx-frame-start 1680000000 --gx-frame-limit 4 --dump-gx-frames "Super Mario Strikers/gcglue-strikers/build/match-debug/frames" --dump-gx-frame-fifos "Super Mario Strikers/gcglue-strikers/build/match-debug/fifos" --dump-gx-frame-memory "Super Mario Strikers/gcglue-strikers/build/match-debug/memory" --dump-gx-textures "Super Mario Strikers/gcglue-strikers/build/match-debug/textures"
 ```
 
 - A captured GX sidecar can be replayed through the generated host without
@@ -117,7 +121,7 @@ python3 -m gcglue execute "Super Mario Strikers/gcglue-strikers/gcglue.toml" --n
   geometry.
 
 ```sh
-python3 -m gcglue replay-gx "Super Mario Strikers/gcglue-strikers/gcglue.toml" "Super Mario Strikers/gcglue-strikers/build/match-debug/fifos/frame_000001.gxfifo.bin" --memory "Super Mario Strikers/gcglue-strikers/build/match-debug/memory/frame_000001.gcmem.bin" --no-codegen --output "Super Mario Strikers/gcglue-strikers/build/match-debug/replay-frame_000001.ppm" --aram-size 33554432
+python3 -m gcglue replay-gx "Super Mario Strikers/gcglue-strikers/gcglue.toml" "Super Mario Strikers/gcglue-strikers/build/match-debug/fifos/frame_000001.gxfifo.bin" --memory "Super Mario Strikers/gcglue-strikers/build/match-debug/memory/frame_000001.gcmem.bin" --no-codegen --output "Super Mario Strikers/gcglue-strikers/build/match-debug/replay-frame_000001.ppm"
 ```
 
 - Keep original DOL/GCM/ISO files unchanged. Generate app projects and output files in a separate working directory.

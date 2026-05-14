@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -14,6 +15,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 #include <unordered_map>
 #include <vector>
 
@@ -23,6 +25,7 @@ namespace {
 
 constexpr std::uint32_t kXerCarry = 0x20000000u;
 constexpr std::uint32_t kHleCallbackReturnPc = 0x7FFFFF00u;
+constexpr float kGxTexCoordClampMax = 0.9999999403953552f;
 
 std::int32_t SignExtend(std::uint32_t value, int bits) {
   const std::uint32_t sign = 1u << (bits - 1);
@@ -41,14 +44,11 @@ std::uint32_t Rotl32(std::uint32_t value, std::uint32_t amount) {
 }
 
 std::uint32_t MaskMbMe(std::uint32_t mb, std::uint32_t me) {
-  std::uint32_t mask = 0;
-  for (std::uint32_t bit = 0; bit < 32; ++bit) {
-    const bool inside = mb <= me ? (bit >= mb && bit <= me) : (bit >= mb || bit <= me);
-    if (inside) {
-      mask |= 0x80000000u >> bit;
-    }
-  }
-  return mask;
+  mb &= 31u;
+  me &= 31u;
+  const std::uint32_t begin_mask = 0xFFFFFFFFu >> mb;
+  const std::uint32_t end_mask = 0xFFFFFFFFu << (31u - me);
+  return mb <= me ? (begin_mask & end_mask) : (begin_mask | end_mask);
 }
 
 void SetCrBit(PPCState& state, std::uint32_t bit, bool value) {
@@ -118,6 +118,39 @@ std::string Unsupported(std::uint32_t pc, std::uint32_t opcode, const char* deta
   out << "unsupported PowerPC instruction at " << Hex(pc) << " opcode=" << Hex(opcode)
       << " (" << detail << ")";
   return out.str();
+}
+
+bool WriteRgbPpmFile(const std::string& path, std::uint32_t width,
+                     std::uint32_t height,
+                     const std::vector<std::uint8_t>& pixels,
+                     std::string* error = nullptr) {
+  const auto output_path = std::filesystem::path(path);
+  if (output_path.has_parent_path()) {
+    std::filesystem::create_directories(output_path.parent_path());
+  }
+
+  std::FILE* out = std::fopen(path.c_str(), "wb");
+  if (out == nullptr) {
+    if (error != nullptr) {
+      *error = "failed to open PPM output " + path;
+    }
+    return false;
+  }
+
+  char header[64];
+  const int header_size =
+      std::snprintf(header, sizeof(header), "P6\n%u %u\n255\n", width, height);
+  bool ok = header_size > 0 &&
+            std::fwrite(header, 1u, static_cast<std::size_t>(header_size), out) ==
+                static_cast<std::size_t>(header_size) &&
+            std::fwrite(pixels.data(), 1u, pixels.size(), out) == pixels.size();
+  if (std::fclose(out) != 0) {
+    ok = false;
+  }
+  if (!ok && error != nullptr) {
+    *error = "failed to write PPM output " + path;
+  }
+  return ok;
 }
 
 std::string RegisterSummary(const PPCState& state) {
@@ -341,7 +374,6 @@ struct GxRenderEvent {
     Copy,
   };
   Kind kind = Kind::Triangle;
-  GxWireTriangle triangle;
   std::uint32_t copy_control = 0;
   std::uint32_t copy_src_xy = 0;
   std::uint32_t copy_src_wh = 0;
@@ -352,6 +384,11 @@ struct GxRenderEvent {
   std::uint32_t clear_gb = 0;
   std::uint32_t clear_z = 0x00FFFFFFu;
   std::uint32_t triangle_index = 0;
+};
+
+struct StrikersOverflowFreeBlock {
+  std::uint32_t payload = 0;
+  std::uint32_t size = 0;
 };
 
 struct GxBrightPixelSource {
@@ -439,18 +476,24 @@ struct GxScissorRect {
   int y1 = 480;
 };
 
-std::vector<GxScissorRange> ComputeGxScissorRanges(int start, int end,
-                                                   int offset, int dimension) {
-  std::vector<GxScissorRange> ranges;
+struct GxScissorRangeList {
+  std::array<GxScissorRange, 9> ranges{};
+  std::size_t count = 0;
+};
+
+GxScissorRangeList ComputeGxScissorRanges(int start, int end,
+                                          int offset, int dimension) {
+  GxScissorRangeList out;
   for (int extra_offset = -4096; extra_offset <= 4096; extra_offset += 1024) {
     const int effective_offset = offset + extra_offset;
     const int clipped_start = std::clamp(start - effective_offset, 0, dimension);
     const int clipped_end = std::clamp(end - effective_offset + 1, 0, dimension);
-    if (clipped_start < clipped_end) {
-      ranges.push_back(GxScissorRange{effective_offset, clipped_start, clipped_end});
+    if (clipped_start < clipped_end && out.count < out.ranges.size()) {
+      out.ranges[out.count++] =
+          GxScissorRange{effective_offset, clipped_start, clipped_end};
     }
   }
-  return ranges;
+  return out;
 }
 
 GxScissorRect ComputeGxScissorRect(const std::array<std::uint32_t, 256>& bp_regs,
@@ -476,13 +519,15 @@ GxScissorRect ComputeGxScissorRect(const std::array<std::uint32_t, 256>& bp_regs
   }
   const int x_offset = static_cast<int>(offset & 0x1FFu) << 1;
   const int y_offset = static_cast<int>((offset >> 10) & 0x1FFu) << 1;
-  const std::vector<GxScissorRange> x_ranges =
+  const GxScissorRangeList x_ranges =
       ComputeGxScissorRanges(left, right, x_offset, width);
-  const std::vector<GxScissorRange> y_ranges =
+  const GxScissorRangeList y_ranges =
       ComputeGxScissorRanges(top, bottom, y_offset, height);
   int best_area = -1;
-  for (const GxScissorRange& x_range : x_ranges) {
-    for (const GxScissorRange& y_range : y_ranges) {
+  for (std::size_t xi = 0; xi < x_ranges.count; ++xi) {
+    const GxScissorRange& x_range = x_ranges.ranges[xi];
+    for (std::size_t yi = 0; yi < y_ranges.count; ++yi) {
+      const GxScissorRange& y_range = y_ranges.ranges[yi];
       const int area = (x_range.end - x_range.start) * (y_range.end - y_range.start);
       if (area > best_area) {
         best_area = area;
@@ -1859,16 +1904,14 @@ std::uint32_t GxTextureMipAddress(std::uint32_t base, std::uint32_t width,
   return address;
 }
 
-bool SampleCmprTexture(const Memory& memory, std::uint32_t base, std::uint32_t width,
-                       std::uint32_t height, float u, float v, std::uint8_t& r,
-                       std::uint8_t& g, std::uint8_t& b, std::uint8_t& a) {
-  if (width == 0 || height == 0) {
+bool SampleCmprTexturePixel(const Memory& memory, std::uint32_t base,
+                            std::uint32_t width, std::uint32_t height,
+                            std::uint32_t x, std::uint32_t y,
+                            std::uint8_t& r, std::uint8_t& g,
+                            std::uint8_t& b, std::uint8_t& a) {
+  if (width == 0 || height == 0 || x >= width || y >= height) {
     return false;
   }
-  u = u - std::floor(u);
-  v = v - std::floor(v);
-  std::uint32_t x = std::min<std::uint32_t>(static_cast<std::uint32_t>(u * width), width - 1);
-  std::uint32_t y = std::min<std::uint32_t>(static_cast<std::uint32_t>(v * height), height - 1);
   const std::uint32_t tiles_w = (width + 7u) / 8u;
   const std::uint32_t tile_x = x / 8u;
   const std::uint32_t tile_y = y / 8u;
@@ -1876,11 +1919,14 @@ bool SampleCmprTexture(const Memory& memory, std::uint32_t base, std::uint32_t w
   const std::uint32_t sub_y = (y & 4u) != 0 ? 1u : 0u;
   const std::uint32_t sub = sub_y * 2u + sub_x;
   const std::uint32_t block_address = base + ((tile_y * tiles_w + tile_x) * 32u) + sub * 8u;
-  if (!memory.ContainsMappedRange(block_address, 8)) {
+  std::uint16_t c0 = 0;
+  std::uint16_t c1 = 0;
+  std::uint32_t indices = 0;
+  if (!memory.TryRead16(block_address, c0) ||
+      !memory.TryRead16(block_address + 2, c1) ||
+      !memory.TryRead32(block_address + 4, indices)) {
     return false;
   }
-  const std::uint16_t c0 = memory.Read16(block_address);
-  const std::uint16_t c1 = memory.Read16(block_address + 2);
   const std::uint32_t colors[4] = {
       ExpandRgb565(c0),
       ExpandRgb565(c1),
@@ -1912,7 +1958,6 @@ bool SampleCmprTexture(const Memory& memory, std::uint32_t base, std::uint32_t w
     palette[3] = palette[2];
     alpha[3] = 0;
   }
-  const std::uint32_t indices = memory.Read32(block_address + 4);
   const std::uint32_t pixel = ((y & 3u) * 4u) + (x & 3u);
   const std::uint32_t selector = (indices >> (30u - pixel * 2u)) & 0x3u;
   const std::uint32_t color = palette[selector];
@@ -1931,10 +1976,10 @@ bool SampleTlutEntry(const Memory& memory, std::uint32_t tlut_address,
     return false;
   }
   const std::uint32_t offset = tlut_address + index * 2u;
-  if (!memory.ContainsMappedRange(offset, 2)) {
+  std::uint16_t value = 0;
+  if (!memory.TryRead16(offset, value)) {
     return false;
   }
-  const std::uint16_t value = memory.Read16(offset);
   const auto set_rgb = [&](std::uint32_t rgb, std::uint8_t alpha = 255) {
     r = static_cast<std::uint8_t>((rgb >> 16) & 0xFFu);
     g = static_cast<std::uint8_t>((rgb >> 8) & 0xFFu);
@@ -1956,39 +2001,290 @@ bool SampleTlutEntry(const Memory& memory, std::uint32_t tlut_address,
   return false;
 }
 
-bool SampleGxTexture(const Memory& memory, std::uint32_t base, std::uint32_t width,
-                     std::uint32_t height, std::uint32_t format,
-                     std::uint32_t wrap_s, std::uint32_t wrap_t, float u, float v,
-                     std::uint8_t& r, std::uint8_t& g, std::uint8_t& b,
-                     std::uint8_t& a, std::uint32_t tlut_address = 0,
-                     std::uint32_t tlut_format = 0,
-                     std::uint32_t tlut_entries = 0,
-                     bool has_tlut = false) {
-  if (width == 0 || height == 0) {
+std::uint32_t WrapGxTexturePixel(int coord, std::uint32_t size,
+                                 std::uint32_t mode) {
+  if (size == 0) {
+    return 0;
+  }
+  if (mode == 1u) { // repeat
+    int wrapped = coord % static_cast<int>(size);
+    if (wrapped < 0) {
+      wrapped += static_cast<int>(size);
+    }
+    return static_cast<std::uint32_t>(wrapped);
+  }
+  if (mode == 2u) { // mirror
+    const int period = static_cast<int>(size * 2u);
+    int mirrored = coord % period;
+    if (mirrored < 0) {
+      mirrored += period;
+    }
+    if (mirrored >= static_cast<int>(size)) {
+      mirrored = period - 1 - mirrored;
+    }
+    return static_cast<std::uint32_t>(mirrored);
+  }
+  return static_cast<std::uint32_t>(
+      std::clamp(coord, 0, static_cast<int>(size - 1u)));
+}
+
+struct GxTextureSampleKey {
+  std::uint32_t base = 0;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::uint32_t format = 0;
+  std::uint32_t x = 0;
+  std::uint32_t y = 0;
+  std::uint32_t tlut_address = 0;
+  std::uint32_t tlut_entries = 0;
+  std::uint32_t tlut_state = 0;
+};
+
+bool operator==(const GxTextureSampleKey& lhs,
+                const GxTextureSampleKey& rhs) {
+  return lhs.base == rhs.base && lhs.width == rhs.width &&
+         lhs.height == rhs.height && lhs.format == rhs.format &&
+         lhs.x == rhs.x && lhs.y == rhs.y &&
+         lhs.tlut_address == rhs.tlut_address &&
+         lhs.tlut_entries == rhs.tlut_entries &&
+         lhs.tlut_state == rhs.tlut_state;
+}
+
+struct GxTextureMipKey {
+  std::uint32_t base = 0;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::uint32_t format = 0;
+  std::uint32_t level = 0;
+};
+
+bool operator==(const GxTextureMipKey& lhs,
+                const GxTextureMipKey& rhs) {
+  return lhs.base == rhs.base && lhs.width == rhs.width &&
+         lhs.height == rhs.height && lhs.format == rhs.format &&
+         lhs.level == rhs.level;
+}
+
+struct GxCachedTextureSample {
+  bool ok = false;
+  std::uint8_t r = 0;
+  std::uint8_t g = 0;
+  std::uint8_t b = 0;
+  std::uint8_t a = 255;
+};
+
+struct GxResolvedTextureMip {
+  bool ok = false;
+  std::uint32_t base = 0;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+};
+
+class GxTextureSampleCache {
+ public:
+  explicit GxTextureSampleCache(std::size_t entry_count = 1u << 16)
+      : entries_(entry_count),
+        mip_entries_(std::max<std::size_t>(64u, entry_count / 8u)),
+        sample_index_mask_(PowerOfTwoMask(entries_.size())),
+        mip_index_mask_(PowerOfTwoMask(mip_entries_.size())) {}
+
+  bool Lookup(const GxTextureSampleKey& key,
+              GxCachedTextureSample& sample,
+              std::size_t* slot = nullptr) const {
+    if (entries_.empty()) {
+      return false;
+    }
+    const std::size_t index = IndexFor(key);
+    if (slot != nullptr) {
+      *slot = index;
+    }
+    const GxTextureSampleCacheEntry& entry = entries_[index];
+    if (!entry.valid || !(entry.key == key)) {
+      return false;
+    }
+    sample = entry.sample;
+    return true;
+  }
+
+  void Store(const GxTextureSampleKey& key,
+             const GxCachedTextureSample& sample) {
+    if (entries_.empty()) {
+      return;
+    }
+    GxTextureSampleCacheEntry& entry = entries_[IndexFor(key)];
+    entry.key = key;
+    entry.sample = sample;
+    entry.valid = true;
+  }
+
+  void StoreAtIndex(std::size_t index, const GxTextureSampleKey& key,
+                    const GxCachedTextureSample& sample) {
+    if (entries_.empty()) {
+      return;
+    }
+    GxTextureSampleCacheEntry& entry = entries_[index];
+    entry.key = key;
+    entry.sample = sample;
+    entry.valid = true;
+  }
+
+  bool ResolveMip(const Memory& memory, std::uint32_t base,
+                  std::uint32_t width, std::uint32_t height,
+                  std::uint32_t format, std::uint32_t requested_level,
+                  std::uint32_t& out_base, std::uint32_t& out_width,
+                  std::uint32_t& out_height) {
+    if (mip_entries_.empty()) {
+      return ResolveMipUncached(memory, base, width, height, format,
+                                requested_level, out_base, out_width,
+                                out_height);
+    }
+    const GxTextureMipKey key{
+        base,
+        width,
+        height,
+        format,
+        std::min<std::uint32_t>(requested_level, 10u),
+    };
+    GxTextureMipCacheEntry& entry = mip_entries_[MipIndexFor(key)];
+    if (entry.valid && entry.key == key) {
+      if (entry.mip.ok) {
+        out_base = entry.mip.base;
+        out_width = entry.mip.width;
+        out_height = entry.mip.height;
+      }
+      return entry.mip.ok;
+    }
+    GxResolvedTextureMip resolved;
+    resolved.ok = ResolveMipUncached(memory, base, width, height, format,
+                                     key.level, resolved.base, resolved.width,
+                                     resolved.height);
+    entry.key = key;
+    entry.mip = resolved;
+    entry.valid = true;
+    if (resolved.ok) {
+      out_base = resolved.base;
+      out_width = resolved.width;
+      out_height = resolved.height;
+    }
+    return resolved.ok;
+  }
+
+ private:
+  struct GxTextureSampleCacheEntry {
+    GxTextureSampleKey key;
+    GxCachedTextureSample sample;
+    bool valid = false;
+  };
+
+  struct GxTextureMipCacheEntry {
+    GxTextureMipKey key;
+    GxResolvedTextureMip mip;
+    bool valid = false;
+  };
+
+  static std::size_t PowerOfTwoMask(std::size_t size) {
+    return size != 0 && (size & (size - 1u)) == 0 ? size - 1u : 0u;
+  }
+
+  static std::uint64_t Hash(const GxTextureSampleKey& key) {
+    std::uint64_t hash = 1469598103934665603ull;
+    const auto mix = [&](std::uint32_t value) {
+      hash ^= value;
+      hash *= 1099511628211ull;
+    };
+    mix(key.base);
+    mix(key.width);
+    mix(key.height);
+    mix(key.format);
+    mix(key.x);
+    mix(key.y);
+    mix(key.tlut_address);
+    mix(key.tlut_entries);
+    mix(key.tlut_state);
+    return hash;
+  }
+
+  static std::uint64_t Hash(const GxTextureMipKey& key) {
+    std::uint64_t hash = 1469598103934665603ull;
+    const auto mix = [&](std::uint32_t value) {
+      hash ^= value;
+      hash *= 1099511628211ull;
+    };
+    mix(key.base);
+    mix(key.width);
+    mix(key.height);
+    mix(key.format);
+    mix(key.level);
+    return hash;
+  }
+
+  std::size_t IndexFor(const GxTextureSampleKey& key) const {
+    const std::uint64_t hash = Hash(key);
+    if (sample_index_mask_ != 0u) {
+      return static_cast<std::size_t>(hash) & sample_index_mask_;
+    }
+    return static_cast<std::size_t>(hash % entries_.size());
+  }
+
+  std::size_t MipIndexFor(const GxTextureMipKey& key) const {
+    const std::uint64_t hash = Hash(key);
+    if (mip_index_mask_ != 0u) {
+      return static_cast<std::size_t>(hash) & mip_index_mask_;
+    }
+    return static_cast<std::size_t>(hash % mip_entries_.size());
+  }
+
+  static bool ResolveMipUncached(const Memory& memory, std::uint32_t base,
+                                 std::uint32_t width, std::uint32_t height,
+                                 std::uint32_t format,
+                                 std::uint32_t requested_level,
+                                 std::uint32_t& out_base,
+                                 std::uint32_t& out_width,
+                                 std::uint32_t& out_height) {
+    std::uint32_t level = std::min<std::uint32_t>(requested_level, 10u);
+    while (true) {
+      const std::uint32_t candidate_width =
+          std::max<std::uint32_t>(1u, width >> level);
+      const std::uint32_t candidate_height =
+          std::max<std::uint32_t>(1u, height >> level);
+      const std::uint32_t candidate_base =
+          GxTextureMipAddress(base, width, height, format, level);
+      const std::uint32_t level_size =
+          GxTextureImageByteSize(candidate_width, candidate_height, format);
+      if (level_size != 0 && memory.ContainsMappedRange(candidate_base, level_size)) {
+        out_base = candidate_base;
+        out_width = candidate_width;
+        out_height = candidate_height;
+        return true;
+      }
+      if (level == 0) {
+        return false;
+      }
+      --level;
+    }
+  }
+
+  std::vector<GxTextureSampleCacheEntry> entries_;
+  std::vector<GxTextureMipCacheEntry> mip_entries_;
+  std::size_t sample_index_mask_ = 0;
+  std::size_t mip_index_mask_ = 0;
+};
+
+bool SampleGxTexturePixel(const Memory& memory, std::uint32_t base,
+                          std::uint32_t width, std::uint32_t height,
+                          std::uint32_t format, std::uint32_t x,
+                          std::uint32_t y, std::uint8_t& r,
+                          std::uint8_t& g, std::uint8_t& b,
+                          std::uint8_t& a, std::uint32_t tlut_address = 0,
+                          std::uint32_t tlut_format = 0,
+                          std::uint32_t tlut_entries = 0,
+                          bool has_tlut = false) {
+  if (width == 0 || height == 0 || x >= width || y >= height) {
     return false;
   }
-  const auto wrap_coord = [](float value, std::uint32_t mode) {
-    if (mode == 1u) { // repeat
-      return value - std::floor(value);
-    }
-    if (mode == 2u) { // mirror
-      float repeated = std::fmod(value, 2.0f);
-      if (repeated < 0.0f) {
-        repeated += 2.0f;
-      }
-      return repeated <= 1.0f ? repeated : 2.0f - repeated;
-    }
-    return std::clamp(value, 0.0f, std::nextafter(1.0f, 0.0f));
-  };
-  u = wrap_coord(u, wrap_s & 3u);
-  v = wrap_coord(v, wrap_t & 3u);
   if (format == 14) {
-    return SampleCmprTexture(memory, base, width, height, u, v, r, g, b, a);
+    return SampleCmprTexturePixel(memory, base, width, height, x, y, r, g, b, a);
   }
-  const std::uint32_t x =
-      std::min<std::uint32_t>(static_cast<std::uint32_t>(u * width), width - 1);
-  const std::uint32_t y =
-      std::min<std::uint32_t>(static_cast<std::uint32_t>(v * height), height - 1);
   const auto set_gray = [&](std::uint8_t intensity, std::uint8_t alpha) {
     r = intensity;
     g = intensity;
@@ -2007,10 +2303,10 @@ bool SampleGxTexture(const Memory& memory, std::uint32_t base, std::uint32_t wid
     const std::uint32_t block =
         TiledTextureBlockAddress(base, width, x, y, 8, 8, 32);
     const std::uint32_t offset = block + (y & 7u) * 4u + ((x & 7u) >> 1);
-    if (!memory.ContainsMappedRange(offset, 1)) {
+    std::uint8_t value = 0;
+    if (!memory.TryRead8(offset, value)) {
       return false;
     }
-    const std::uint8_t value = memory.Read8(offset);
     const std::uint8_t nibble = (x & 1u) == 0 ? value >> 4 : value & 0x0Fu;
     if (format == 8 && has_tlut &&
         SampleTlutEntry(memory, tlut_address, tlut_format, tlut_entries,
@@ -2024,10 +2320,10 @@ bool SampleGxTexture(const Memory& memory, std::uint32_t base, std::uint32_t wid
     const std::uint32_t block =
         TiledTextureBlockAddress(base, width, x, y, 8, 4, 32);
     const std::uint32_t offset = block + (y & 3u) * 8u + (x & 7u);
-    if (!memory.ContainsMappedRange(offset, 1)) {
+    std::uint8_t intensity = 0;
+    if (!memory.TryRead8(offset, intensity)) {
       return false;
     }
-    const std::uint8_t intensity = memory.Read8(offset);
     if (format == 9 && has_tlut &&
         SampleTlutEntry(memory, tlut_address, tlut_format, tlut_entries,
                         intensity, r, g, b, a)) {
@@ -2039,10 +2335,11 @@ bool SampleGxTexture(const Memory& memory, std::uint32_t base, std::uint32_t wid
     const std::uint32_t block =
         TiledTextureBlockAddress(base, width, x, y, 4, 4, 32);
     const std::uint32_t offset = block + (((y & 3u) * 4u) + (x & 3u)) * 2u;
-    if (!memory.ContainsMappedRange(offset, 2)) {
+    std::uint16_t index_value = 0;
+    if (!memory.TryRead16(offset, index_value)) {
       return false;
     }
-    const std::uint32_t index = memory.Read16(offset) & 0x3FFFu;
+    const std::uint32_t index = index_value & 0x3FFFu;
     if (has_tlut &&
         SampleTlutEntry(memory, tlut_address, tlut_format, tlut_entries,
                         index, r, g, b, a)) {
@@ -2055,10 +2352,10 @@ bool SampleGxTexture(const Memory& memory, std::uint32_t base, std::uint32_t wid
     const std::uint32_t block =
         TiledTextureBlockAddress(base, width, x, y, 8, 4, 32);
     const std::uint32_t offset = block + (y & 3u) * 8u + (x & 7u);
-    if (!memory.ContainsMappedRange(offset, 1)) {
+    std::uint8_t value = 0;
+    if (!memory.TryRead8(offset, value)) {
       return false;
     }
-    const std::uint8_t value = memory.Read8(offset);
     a = static_cast<std::uint8_t>((value >> 4) * 17u);
     r = g = b = static_cast<std::uint8_t>((value & 0x0Fu) * 17u);
     return true;
@@ -2067,10 +2364,10 @@ bool SampleGxTexture(const Memory& memory, std::uint32_t base, std::uint32_t wid
     const std::uint32_t block =
         TiledTextureBlockAddress(base, width, x, y, 4, 4, 32);
     const std::uint32_t offset = block + (y & 3u) * 8u + (x & 3u) * 2u;
-    if (!memory.ContainsMappedRange(offset, 2)) {
+    std::uint16_t value = 0;
+    if (!memory.TryRead16(offset, value)) {
       return false;
     }
-    const std::uint16_t value = memory.Read16(offset);
     a = static_cast<std::uint8_t>(value >> 8);
     r = g = b = static_cast<std::uint8_t>(value & 0xFFu);
     return true;
@@ -2079,10 +2376,10 @@ bool SampleGxTexture(const Memory& memory, std::uint32_t base, std::uint32_t wid
     const std::uint32_t block =
         TiledTextureBlockAddress(base, width, x, y, 4, 4, 32);
     const std::uint32_t offset = block + (y & 3u) * 8u + (x & 3u) * 2u;
-    if (!memory.ContainsMappedRange(offset, 2)) {
+    std::uint16_t value = 0;
+    if (!memory.TryRead16(offset, value)) {
       return false;
     }
-    const std::uint16_t value = memory.Read16(offset);
     return set_rgb(format == 4 ? ExpandRgb565(value) : ExpandRgb5A3(value),
                    format == 4 ? 255 : AlphaRgb5A3(value));
   }
@@ -2091,16 +2388,106 @@ bool SampleGxTexture(const Memory& memory, std::uint32_t base, std::uint32_t wid
         TiledTextureBlockAddress(base, width, x, y, 4, 4, 64);
     const std::uint32_t ar = block + (y & 3u) * 8u + (x & 3u) * 2u;
     const std::uint32_t gb = block + 32u + (y & 3u) * 8u + (x & 3u) * 2u;
-    if (!memory.ContainsMappedRange(ar, 2) || !memory.ContainsMappedRange(gb, 2)) {
+    std::uint16_t ar_pair = 0;
+    std::uint16_t gb_pair = 0;
+    if (!memory.TryRead16(ar, ar_pair) || !memory.TryRead16(gb, gb_pair)) {
       return false;
     }
-    a = memory.Read8(ar);
-    r = memory.Read8(ar + 1);
-    g = memory.Read8(gb);
-    b = memory.Read8(gb + 1);
+    a = static_cast<std::uint8_t>(ar_pair >> 8);
+    r = static_cast<std::uint8_t>(ar_pair & 0xFFu);
+    g = static_cast<std::uint8_t>(gb_pair >> 8);
+    b = static_cast<std::uint8_t>(gb_pair & 0xFFu);
     return true;
   }
   return false;
+}
+
+bool SampleGxTexturePixelCached(const Memory& memory, std::uint32_t base,
+                                std::uint32_t width, std::uint32_t height,
+                                std::uint32_t format, std::uint32_t x,
+                                std::uint32_t y, std::uint8_t& r,
+                                std::uint8_t& g, std::uint8_t& b,
+                                std::uint8_t& a,
+                                std::uint32_t tlut_address = 0,
+                                std::uint32_t tlut_format = 0,
+                                std::uint32_t tlut_entries = 0,
+                                bool has_tlut = false,
+                                GxTextureSampleCache* cache = nullptr) {
+  if (cache == nullptr) {
+    return SampleGxTexturePixel(memory, base, width, height, format, x, y,
+                                r, g, b, a, tlut_address, tlut_format,
+                                tlut_entries, has_tlut);
+  }
+  const GxTextureSampleKey key{
+      base,
+      width,
+      height,
+      format,
+      x,
+      y,
+      tlut_address,
+      tlut_entries,
+      (tlut_format & 0xFFFFu) | (has_tlut ? 0x80000000u : 0u),
+  };
+  GxCachedTextureSample sample;
+  std::size_t slot = 0;
+  if (cache->Lookup(key, sample, &slot)) {
+    if (sample.ok) {
+      r = sample.r;
+      g = sample.g;
+      b = sample.b;
+      a = sample.a;
+    }
+    return sample.ok;
+  }
+  sample.ok = SampleGxTexturePixel(memory, base, width, height, format, x, y,
+                                   sample.r, sample.g, sample.b, sample.a,
+                                   tlut_address, tlut_format, tlut_entries,
+                                   has_tlut);
+  cache->StoreAtIndex(slot, key, sample);
+  if (sample.ok) {
+    r = sample.r;
+    g = sample.g;
+    b = sample.b;
+    a = sample.a;
+  }
+  return sample.ok;
+}
+
+bool SampleGxTexture(const Memory& memory, std::uint32_t base, std::uint32_t width,
+                     std::uint32_t height, std::uint32_t format,
+                     std::uint32_t wrap_s, std::uint32_t wrap_t, float u, float v,
+                     std::uint8_t& r, std::uint8_t& g, std::uint8_t& b,
+                     std::uint8_t& a, std::uint32_t tlut_address = 0,
+                     std::uint32_t tlut_format = 0,
+                     std::uint32_t tlut_entries = 0,
+                     bool has_tlut = false,
+                     GxTextureSampleCache* cache = nullptr) {
+  if (width == 0 || height == 0) {
+    return false;
+  }
+  const auto wrap_coord = [](float value, std::uint32_t mode) {
+    if (mode == 1u) { // repeat
+      return value - std::floor(value);
+    }
+    if (mode == 2u) { // mirror
+      float repeated = std::fmod(value, 2.0f);
+      if (repeated < 0.0f) {
+        repeated += 2.0f;
+      }
+      return repeated <= 1.0f ? repeated : 2.0f - repeated;
+    }
+    return std::clamp(value, 0.0f, kGxTexCoordClampMax);
+  };
+  u = wrap_coord(u, wrap_s & 3u);
+  v = wrap_coord(v, wrap_t & 3u);
+  const std::uint32_t x =
+      std::min<std::uint32_t>(static_cast<std::uint32_t>(u * width), width - 1);
+  const std::uint32_t y =
+      std::min<std::uint32_t>(static_cast<std::uint32_t>(v * height), height - 1);
+  return SampleGxTexturePixelCached(memory, base, width, height, format, x, y,
+                                    r, g, b, a, tlut_address, tlut_format,
+                                    tlut_entries, has_tlut, cache);
 }
 
 struct GxPreviewColor {
@@ -2126,7 +2513,8 @@ bool SampleGxTextureFiltered(const Memory& memory, std::uint32_t base,
                              float lod_bias = 0.0f,
                              float min_lod = 0.0f,
                              float max_lod = 10.0f,
-                             bool lod_clamp = false) {
+                             bool lod_clamp = false,
+                             GxTextureSampleCache* cache = nullptr) {
   const auto to_u8 = [](int value) {
     return static_cast<std::uint8_t>(std::clamp(value, 0, 255));
   };
@@ -2142,6 +2530,10 @@ bool SampleGxTextureFiltered(const Memory& memory, std::uint32_t base,
                                std::uint32_t& out_base,
                                std::uint32_t& out_width,
                                std::uint32_t& out_height) {
+    if (cache != nullptr) {
+      return cache->ResolveMip(memory, base_address, base_width, base_height,
+                               format, level, out_base, out_width, out_height);
+    }
     level = std::min<std::uint32_t>(level, 10u);
     while (true) {
       const std::uint32_t candidate_width =
@@ -2176,7 +2568,8 @@ bool SampleGxTextureFiltered(const Memory& memory, std::uint32_t base,
       std::uint8_t sa = 255;
       if (!SampleGxTexture(memory, level_base, level_width, level_height,
                            format, wrap_s, wrap_t, u, v, sr, sg, sb, sa,
-                           tlut_address, tlut_format, tlut_entries, has_tlut)) {
+                           tlut_address, tlut_format, tlut_entries, has_tlut,
+                           cache)) {
         return false;
       }
       out = GxPreviewColor{sr, sg, sb, sa};
@@ -2193,13 +2586,14 @@ bool SampleGxTextureFiltered(const Memory& memory, std::uint32_t base,
       std::uint8_t sg = 0;
       std::uint8_t sb = 0;
       std::uint8_t sa = 255;
-      const float su = (static_cast<float>(x) + 0.5f) /
-                       static_cast<float>(level_width);
-      const float sv = (static_cast<float>(y) + 0.5f) /
-                       static_cast<float>(level_height);
-      if (!SampleGxTexture(memory, level_base, level_width, level_height,
-                           format, wrap_s, wrap_t, su, sv, sr, sg, sb, sa,
-                           tlut_address, tlut_format, tlut_entries, has_tlut)) {
+      const std::uint32_t wrapped_x =
+          WrapGxTexturePixel(x, level_width, wrap_s & 3u);
+      const std::uint32_t wrapped_y =
+          WrapGxTexturePixel(y, level_height, wrap_t & 3u);
+      if (!SampleGxTexturePixelCached(
+              memory, level_base, level_width, level_height, format,
+              wrapped_x, wrapped_y, sr, sg, sb, sa, tlut_address,
+              tlut_format, tlut_entries, has_tlut, cache)) {
         return false;
       }
       sample_out = GxPreviewColor{sr, sg, sb, sa};
@@ -2217,7 +2611,8 @@ bool SampleGxTextureFiltered(const Memory& memory, std::uint32_t base,
       std::uint8_t sa = 255;
       if (!SampleGxTexture(memory, level_base, level_width, level_height,
                            format, wrap_s, wrap_t, u, v, sr, sg, sb, sa,
-                           tlut_address, tlut_format, tlut_entries, has_tlut)) {
+                           tlut_address, tlut_format, tlut_entries, has_tlut,
+                           cache)) {
         return false;
       }
       out = GxPreviewColor{sr, sg, sb, sa};
@@ -2337,22 +2732,7 @@ bool WriteGxTexturePreviewPpm(const Memory& memory, const GxBrightPixelSource& s
       }
     }
   }
-  const auto ppm_path = std::filesystem::path(path);
-  if (ppm_path.has_parent_path()) {
-    std::filesystem::create_directories(ppm_path.parent_path());
-  }
-  const auto output_path = std::filesystem::path(path);
-  if (output_path.has_parent_path()) {
-    std::filesystem::create_directories(output_path.parent_path());
-  }
-  std::ofstream out(path, std::ios::binary);
-  if (!out) {
-    return false;
-  }
-  out << "P6\n" << out_width << " " << out_height << "\n255\n";
-  out.write(reinterpret_cast<const char*>(pixels.data()),
-            static_cast<std::streamsize>(pixels.size()));
-  return true;
+  return WriteRgbPpmFile(path, out_width, out_height, pixels);
 }
 
 int ClampTev(int value) {
@@ -3243,7 +3623,8 @@ bool ShadeGxTevPixel(const Memory& memory, const GxWireTriangle& triangle,
                      const GxPreviewColor& vertex_color1,
                      float screen_span_x, float screen_span_y,
                      GxPreviewColor& out_color, std::uint32_t& texture_misses,
-                     std::uint32_t& ras_stages) {
+                     std::uint32_t& ras_stages,
+                     GxTextureSampleCache* texture_cache = nullptr) {
   const auto component = [](const GxPreviewColor& color, std::uint32_t channel) {
     switch (channel & 0x3u) {
       case 0:
@@ -3332,7 +3713,7 @@ bool ShadeGxTevPixel(const Memory& memory, const GxWireTriangle& triangle,
             EstimateGxTextureLod(triangle, tev.texture, screen_span_x, screen_span_y,
                                  w0, w1, w2),
             tev.texture.lod_bias, tev.texture.min_lod, tev.texture.max_lod,
-            tev.texture.lod_clamp);
+            tev.texture.lod_clamp, texture_cache);
         if (sampled) {
           tex = GxPreviewColor{tr, tg, tb, ta};
           sampled_any_texture = true;
@@ -3446,22 +3827,25 @@ void AddPrimitiveWireSegments(std::vector<GxWireSegment>& segments,
                               const std::array<std::uint32_t, 4>& tev_color_bg,
                               const std::array<std::uint32_t, 4>& tev_konst_ra,
                               const std::array<std::uint32_t, 4>& tev_konst_bg,
-                              const std::array<GxTlutLoadInfo, 1024>& tlut_slots) {
+                              const std::array<GxTlutLoadInfo, 1024>& tlut_slots,
+                              bool capture_segments = true) {
   constexpr std::size_t kMaxSegments = 300000;
   constexpr std::size_t kMaxTriangles = 160000;
   const auto add_edge = [&](const GxWireVertex& a, const GxWireVertex& b) {
-    if (segments.size() < kMaxSegments) {
+    if (capture_segments && segments.size() < kMaxSegments) {
       segments.push_back(GxWireSegment{a, b});
     }
   };
   const auto add_triangle = [&](const GxWireVertex& a, const GxWireVertex& b,
                                 const GxWireVertex& c) {
     if (triangles.size() < kMaxTriangles) {
-      GxWireTriangle triangle;
+      const std::uint32_t triangle_index =
+          static_cast<std::uint32_t>(triangles.size());
+      GxWireTriangle& triangle = triangles.emplace_back();
       triangle.a = a;
       triangle.b = b;
       triangle.c = c;
-      triangle.color = static_cast<std::uint32_t>(triangles.size());
+      triangle.color = triangle_index;
       triangle.z_mode = bp_regs[0x40];
       triangle.blend_mode = bp_regs[0x41];
       triangle.alpha_compare = bp_regs[0xF3];
@@ -3603,11 +3987,9 @@ void AddPrimitiveWireSegments(std::vector<GxWireSegment>& segments,
           triangle.texture_enabled = true;
         }
       }
-      triangles.push_back(triangle);
       GxRenderEvent event;
       event.kind = GxRenderEvent::Kind::Triangle;
-      event.triangle = triangle;
-      event.triangle_index = static_cast<std::uint32_t>(triangles.size() - 1u);
+      event.triangle_index = triangle_index;
       events.push_back(event);
     }
   };
@@ -3684,6 +4066,14 @@ bool WriteGxWireframePpm(const std::vector<std::uint8_t>& fifo, Memory& memory,
   std::vector<GxWireSegment> segments;
   std::vector<GxWireTriangle> triangles;
   std::vector<GxRenderEvent> render_events;
+  const bool capture_wire_segments = force_wire_overlay || !fast_preview;
+  const std::size_t estimated_triangles =
+      std::min<std::size_t>(160000u, (fifo.size() / 8u) + 1024u);
+  triangles.reserve(estimated_triangles);
+  render_events.reserve(estimated_triangles + 256u);
+  if (capture_wire_segments) {
+    segments.reserve(std::min<std::size_t>(300000u, estimated_triangles * 3u));
+  }
   std::uint32_t primitive_count = 0;
   std::uint32_t vertex_count_total = 0;
   std::uint32_t screen_vertex_count = 0;
@@ -3968,48 +4358,65 @@ bool WriteGxWireframePpm(const std::vector<std::uint8_t>& fifo, Memory& memory,
           AddPrimitiveWireSegments(segments, triangles, render_events, vertices,
                                    primitive_opcode, bp_regs, xf_regs, tev_color_ra,
                                    tev_color_bg, tev_konst_ra, tev_konst_bg,
-                                   tlut_slots);
+                                   tlut_slots, capture_wire_segments);
       }
     }
   };
   parse_fifo(parse_fifo, fifo.data(), fifo.size(), 0);
-  if (segments.empty()) {
+  if (triangles.empty() && segments.empty()) {
     message = "no GX position primitives were available for wireframe dump";
     return false;
   }
 
-  std::array<std::vector<float>, 3> axis_values;
-  const auto include = [&](const GxWireVertex& vertex) {
-    const std::array<float, 3> values{vertex.x, vertex.y, vertex.z};
-    for (std::size_t axis = 0; axis < values.size(); ++axis) {
-      if (std::isfinite(values[axis])) {
-        axis_values[axis].push_back(values[axis]);
+  bool needs_fallback_projection = force_wire_overlay || (!fast_preview && triangles.empty());
+  if (!fast_preview && !needs_fallback_projection) {
+    for (const auto& triangle : triangles) {
+      if (!triangle.a.has_screen || !triangle.b.has_screen || !triangle.c.has_screen) {
+        needs_fallback_projection = true;
+        break;
       }
     }
-  };
-  for (const auto& segment : segments) {
-    include(segment.a);
-    include(segment.b);
   }
-  std::array<float, 3> min_v{};
-  std::array<float, 3> max_v{};
-  for (std::size_t axis = 0; axis < axis_values.size(); ++axis) {
-    auto& values = axis_values[axis];
-    if (values.empty()) {
-      min_v[axis] = 0.0f;
-      max_v[axis] = 1.0f;
-      continue;
-    }
-    std::sort(values.begin(), values.end());
-    const std::size_t low = values.size() / 50;
-    const std::size_t high = values.size() - 1 - low;
-    min_v[axis] = values[low];
-    max_v[axis] = values[std::max(low, high)];
-  }
+  std::array<float, 3> min_v{0.0f, 0.0f, 0.0f};
+  std::array<float, 3> max_v{1.0f, 1.0f, 1.0f};
   std::array<std::uint32_t, 3> axes{0, 1, 2};
-  std::sort(axes.begin(), axes.end(), [&](std::uint32_t lhs, std::uint32_t rhs) {
-    return (max_v[lhs] - min_v[lhs]) > (max_v[rhs] - min_v[rhs]);
-  });
+  if (needs_fallback_projection) {
+    std::array<std::vector<float>, 3> axis_values;
+    const auto include = [&](const GxWireVertex& vertex) {
+      const std::array<float, 3> values{vertex.x, vertex.y, vertex.z};
+      for (std::size_t axis = 0; axis < values.size(); ++axis) {
+        if (std::isfinite(values[axis])) {
+          axis_values[axis].push_back(values[axis]);
+        }
+      }
+    };
+    if (!segments.empty()) {
+      for (const auto& segment : segments) {
+        include(segment.a);
+        include(segment.b);
+      }
+    } else {
+      for (const auto& triangle : triangles) {
+        include(triangle.a);
+        include(triangle.b);
+        include(triangle.c);
+      }
+    }
+    for (std::size_t axis = 0; axis < axis_values.size(); ++axis) {
+      auto& values = axis_values[axis];
+      if (values.empty()) {
+        continue;
+      }
+      std::sort(values.begin(), values.end());
+      const std::size_t low = values.size() / 50;
+      const std::size_t high = values.size() - 1 - low;
+      min_v[axis] = values[low];
+      max_v[axis] = values[std::max(low, high)];
+    }
+    std::sort(axes.begin(), axes.end(), [&](std::uint32_t lhs, std::uint32_t rhs) {
+      return (max_v[lhs] - min_v[lhs]) > (max_v[rhs] - min_v[rhs]);
+    });
+  }
   const std::uint32_t axis_x = axes[0];
   const std::uint32_t axis_y = axes[1];
   float range_x = max_v[axis_x] - min_v[axis_x];
@@ -4065,6 +4472,7 @@ bool WriteGxWireframePpm(const std::vector<std::uint8_t>& fifo, Memory& memory,
   std::uint32_t raw_screen_vertices = 0;
   std::uint32_t raw_screen_in_bounds = 0;
   const bool collect_diagnostics = !fast_preview;
+  GxTextureSampleCache texture_sample_cache(fast_preview ? (1u << 15) : (1u << 16));
   std::unordered_map<std::uint64_t, GxBrightSourceStats> bright_probe_sources;
   std::unordered_map<std::uint64_t, GxBrightSourceStats> bright_probe_triangles;
   std::unordered_map<std::uint64_t, GxBrightSourceStats> dark_probe_sources;
@@ -4622,10 +5030,14 @@ bool WriteGxWireframePpm(const std::vector<std::uint8_t>& fifo, Memory& memory,
     for (std::uint32_t y = 0; y < copyback.height; ++y) {
       for (std::uint32_t x = 0; x < copyback.width; x += 2u) {
         const std::uint32_t address = copyback.dest + y * copyback.stride + (x / 2u) * 4u;
-        const std::uint8_t y0 = memory.Read8(address + 0u);
-        const std::uint8_t u = memory.Read8(address + 1u);
-        const std::uint8_t y1 = memory.Read8(address + 2u);
-        const std::uint8_t v = memory.Read8(address + 3u);
+        std::uint32_t yuyv = 0;
+        if (!memory.TryRead32(address, yuyv)) {
+          return false;
+        }
+        const std::uint8_t y0 = static_cast<std::uint8_t>(yuyv >> 24);
+        const std::uint8_t u = static_cast<std::uint8_t>((yuyv >> 16) & 0xFFu);
+        const std::uint8_t y1 = static_cast<std::uint8_t>((yuyv >> 8) & 0xFFu);
+        const std::uint8_t v = static_cast<std::uint8_t>(yuyv & 0xFFu);
         std::uint8_t r = 0;
         std::uint8_t g = 0;
         std::uint8_t b = 0;
@@ -4920,7 +5332,10 @@ bool WriteGxWireframePpm(const std::vector<std::uint8_t>& fifo, Memory& memory,
     if (event.triangle_index < triangle_begin) {
       continue;
     }
-    const auto& triangle = event.triangle;
+    if (event.triangle_index >= triangles.size()) {
+      continue;
+    }
+    const auto& triangle = triangles[event.triangle_index];
     if (!triangle.a.has_screen || !triangle.b.has_screen || !triangle.c.has_screen) {
       ++projected_span_rejects;
       record_probe_reject_cover(triangle, 0);
@@ -5260,11 +5675,23 @@ bool WriteGxWireframePpm(const std::vector<std::uint8_t>& fifo, Memory& memory,
           GxPreviewColor legacy_color;
           GxPreviewColor legacy_raw_color;
           bool legacy_sampled = false;
+          bool fallback_sample_attempted = false;
+          bool legacy_sample_attempted = false;
           float legacy_u = std::numeric_limits<float>::quiet_NaN();
           float legacy_v = std::numeric_limits<float>::quiet_NaN();
           float fallback_lod_pixel = fallback_lod;
           float legacy_lod_pixel = legacy_lod;
-          if (textured && fallback_texture != nullptr) {
+          const bool tev_configured = triangle.tev_stage_count > 1u ||
+                                      triangle.tev_stages[0].color_env != 0 ||
+                                      triangle.tev_stages[0].alpha_env != 0;
+          const auto sample_fallback_texture = [&]() {
+            if (fallback_sample_attempted) {
+              return fallback_sampled;
+            }
+            fallback_sample_attempted = true;
+            if (!textured || fallback_texture == nullptr) {
+              return false;
+            }
             const std::uint32_t texcoord =
                 ResolveGxTexcoordIndex(triangle, fallback_texture->texcoord);
             const float u = interp_perspective_float(triangle.a.tex_u[texcoord],
@@ -5294,7 +5721,7 @@ bool WriteGxWireframePpm(const std::vector<std::uint8_t>& fifo, Memory& memory,
                     fallback_texture->has_tlut, fallback_texture->mipmap_filter,
                     fallback_lod_pixel, fallback_texture->lod_bias,
                     fallback_texture->min_lod, fallback_texture->max_lod,
-                    fallback_texture->lod_clamp)) {
+                    fallback_texture->lod_clamp, &texture_sample_cache)) {
               fallback_raw_color = GxPreviewColor{tr, tg, tb, ta};
               fallback_color.r = (static_cast<std::uint32_t>(tr) * vr) / 255u;
               fallback_color.g = (static_cast<std::uint32_t>(tg) * vg) / 255u;
@@ -5302,10 +5729,18 @@ bool WriteGxWireframePpm(const std::vector<std::uint8_t>& fifo, Memory& memory,
               fallback_color.a = (static_cast<std::uint32_t>(ta) * va) / 255u;
               fallback_sampled = true;
             }
-          }
-          if (triangle.texture_enabled && triangle.a.has_uv && triangle.b.has_uv &&
-              triangle.c.has_uv && SupportedGxTextureFormat(triangle.texture_format) &&
-              memory.ContainsMappedRange(triangle.texture_address, 1)) {
+            return fallback_sampled;
+          };
+          const auto sample_legacy_texture = [&]() {
+            if (legacy_sample_attempted) {
+              return legacy_sampled;
+            }
+            legacy_sample_attempted = true;
+            if (!triangle.texture_enabled || !triangle.a.has_uv || !triangle.b.has_uv ||
+                !triangle.c.has_uv || !SupportedGxTextureFormat(triangle.texture_format) ||
+                !memory.ContainsMappedRange(triangle.texture_address, 1)) {
+              return false;
+            }
             const float u = interp_perspective_float(triangle.a.u, triangle.b.u,
                                                      triangle.c.u, w0, w1, w2);
             const float v = interp_perspective_float(triangle.a.v, triangle.b.v,
@@ -5332,7 +5767,7 @@ bool WriteGxWireframePpm(const std::vector<std::uint8_t>& fifo, Memory& memory,
                     triangle.texture_has_tlut, triangle.texture_mipmap_filter,
                     legacy_lod_pixel, triangle.texture_lod_bias,
                     triangle.texture_min_lod, triangle.texture_max_lod,
-                    triangle.texture_lod_clamp)) {
+                    triangle.texture_lod_clamp, &texture_sample_cache)) {
               legacy_raw_color = GxPreviewColor{tr, tg, tb, ta};
               legacy_color.r = (static_cast<std::uint32_t>(tr) * vr) / 255u;
               legacy_color.g = (static_cast<std::uint32_t>(tg) * vg) / 255u;
@@ -5340,10 +5775,12 @@ bool WriteGxWireframePpm(const std::vector<std::uint8_t>& fifo, Memory& memory,
               legacy_color.a = (static_cast<std::uint32_t>(ta) * va) / 255u;
               legacy_sampled = true;
             }
+            return legacy_sampled;
+          };
+          if (!tev_configured || collect_diagnostics) {
+            (void)sample_fallback_texture();
+            (void)sample_legacy_texture();
           }
-          const bool tev_configured = triangle.tev_stage_count > 1u ||
-                                      triangle.tev_stages[0].color_env != 0 ||
-                                      triangle.tev_stages[0].alpha_env != 0;
           const auto legacy_source = [&](std::uint32_t source) {
             return GxBrightPixelSource{triangle.texture_address, triangle.texture_format,
                                        triangle.texture_width, triangle.texture_height,
@@ -5366,9 +5803,14 @@ bool WriteGxWireframePpm(const std::vector<std::uint8_t>& fifo, Memory& memory,
             const std::uint32_t tev_misses_before = tev_texture_misses;
             if (ShadeGxTevPixel(memory, triangle, w0, w1, w2, vertex_color,
                                 vertex_color1, screen_span_x, screen_span_y, shaded,
-                                tev_texture_misses, tev_ras_stages)) {
+                                tev_texture_misses, tev_ras_stages,
+                                &texture_sample_cache)) {
               const bool allow_texture_fallback =
                   tev_texture_misses != tev_misses_before;
+              if (allow_texture_fallback) {
+                (void)sample_legacy_texture();
+                (void)sample_fallback_texture();
+              }
               GxBrightPixelSource bright_source =
                   fallback_texture != nullptr ? stage_source(1, fallback_texture)
                                               : flat_source(1);
@@ -5589,7 +6031,7 @@ bool WriteGxWireframePpm(const std::vector<std::uint8_t>& fifo, Memory& memory,
     alpha_pixels = std::move(scaled_alpha);
     scaled_present_height = last_presented_copy_height;
   }
-  const bool draw_wire_overlay = force_wire_overlay || filled_triangles < 8;
+  const bool draw_wire_overlay = force_wire_overlay || (!fast_preview && filled_triangles < 8);
   if (draw_wire_overlay) {
     for (const auto& segment : segments) {
       const auto [x0, y0] = project(segment.a);
@@ -5612,18 +6054,13 @@ bool WriteGxWireframePpm(const std::vector<std::uint8_t>& fifo, Memory& memory,
     }
   }
 
-  const auto wire_dump_path = std::filesystem::path(path);
-  if (wire_dump_path.has_parent_path()) {
-    std::filesystem::create_directories(wire_dump_path.parent_path());
-  }
-  std::ofstream out(path, std::ios::binary);
-  if (!out) {
-    message = "failed to open GX wireframe dump " + path;
+  if (!WriteRgbPpmFile(path, kWidth, kHeight, pixels, &message)) {
     return false;
   }
-  out << "P6\n" << kWidth << " " << kHeight << "\n255\n";
-  out.write(reinterpret_cast<const char*>(pixels.data()),
-            static_cast<std::streamsize>(pixels.size()));
+  if (fast_preview) {
+    message.clear();
+    return true;
+  }
   std::ostringstream detail;
   detail << "wrote native GX wireframe " << path << " primitives=" << primitive_count
          << " vertices=" << vertex_count_total << " segments=" << segments.size()
@@ -6592,10 +7029,13 @@ std::uint8_t TransferIplByte(ExiIplState& ipl, std::uint8_t byte) {
 bool Runtime::RenderGxFifoPreview(const std::vector<std::uint8_t>& fifo,
                                   const std::string& output_path,
                                   const std::vector<std::uint32_t>* background_argb,
-                                  bool force_wire_overlay) {
+                                  bool force_wire_overlay,
+                                  bool fast_preview,
+                                  const std::string& texture_dump_dir) {
   std::string message;
   const bool ok = WriteGxWireframePpm(fifo, memory_, background_argb, output_path, message,
-                                      nullptr, config_.gx_textures_dir, force_wire_overlay);
+                                      nullptr, texture_dump_dir, force_wire_overlay,
+                                      fast_preview);
   if (!message.empty()) {
     Log(message);
   }
@@ -6660,6 +7100,8 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
   };
   Pad0LiveState pad0_state_file;
   std::uint64_t pad0_state_file_last_poll = std::numeric_limits<std::uint64_t>::max();
+  std::filesystem::file_time_type pad0_state_file_last_mtime{};
+  bool pad0_state_file_has_mtime = false;
   bool pad0_state_file_logged_ready = false;
   bool pad0_state_file_logged_missing = false;
   bool pad0_state_file_logged_invalid = false;
@@ -6683,10 +7125,25 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
     }
     if (pad0_state_file_last_poll != std::numeric_limits<std::uint64_t>::max() &&
         state.instructions >= pad0_state_file_last_poll &&
-        state.instructions - pad0_state_file_last_poll < 10000) {
+        state.instructions - pad0_state_file_last_poll < 50000) {
       return;
     }
     pad0_state_file_last_poll = state.instructions;
+    std::error_code mtime_error;
+    const std::filesystem::file_time_type pad0_state_file_mtime =
+        std::filesystem::last_write_time(config_.pad0_state_path, mtime_error);
+    if (mtime_error) {
+      if (!pad0_state_file_logged_missing) {
+        Log("pad0 state file not yet readable " + config_.pad0_state_path);
+        pad0_state_file_logged_missing = true;
+      }
+      return;
+    }
+    if (pad0_state_file_has_mtime && pad0_state_file_mtime == pad0_state_file_last_mtime) {
+      return;
+    }
+    pad0_state_file_last_mtime = pad0_state_file_mtime;
+    pad0_state_file_has_mtime = true;
     std::ifstream input(config_.pad0_state_path);
     if (!input) {
       if (!pad0_state_file_logged_missing) {
@@ -6864,9 +7321,67 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
     }
     return false;
   };
+  const std::uint32_t mem1_size = memory_.mem1_size();
+  const std::uint32_t aram_size = memory_.aram_size();
+  std::uint8_t* const mem1_data = memory_.mutable_mem1_data();
+  std::uint8_t* const aram_data = memory_.mutable_aram_data();
+  const auto MappedPointer = [&](std::uint32_t address, std::size_t size,
+                                 bool* is_mem1 = nullptr) -> std::uint8_t* {
+    const std::uint64_t begin = address;
+    const std::uint64_t end = begin + size;
+    if (begin >= kMem1CachedStart &&
+        end <= static_cast<std::uint64_t>(kMem1CachedStart) + mem1_size) {
+      if (is_mem1 != nullptr) {
+        *is_mem1 = true;
+      }
+      return mem1_data + (begin - kMem1CachedStart);
+    }
+    if (begin >= kMem1PhysicalStart &&
+        end <= static_cast<std::uint64_t>(kMem1PhysicalStart) + mem1_size) {
+      if (is_mem1 != nullptr) {
+        *is_mem1 = true;
+      }
+      return mem1_data + (begin - kMem1PhysicalStart);
+    }
+    if (begin >= kMem1UncachedStart &&
+        end <= static_cast<std::uint64_t>(kMem1UncachedStart) + mem1_size) {
+      if (is_mem1 != nullptr) {
+        *is_mem1 = true;
+      }
+      return mem1_data + (begin - kMem1UncachedStart);
+    }
+    if (begin >= kAramVirtualStart &&
+        end <= static_cast<std::uint64_t>(kAramVirtualStart) + aram_size) {
+      if (is_mem1 != nullptr) {
+        *is_mem1 = false;
+      }
+      return aram_data + (begin - kAramVirtualStart);
+    }
+    return nullptr;
+  };
+  const auto ReadBe16Mapped = [](const std::uint8_t* data) -> std::uint16_t {
+    return static_cast<std::uint16_t>((static_cast<std::uint16_t>(data[0]) << 8u) |
+                                      static_cast<std::uint16_t>(data[1]));
+  };
+  const auto ReadBe32Mapped = [](const std::uint8_t* data) -> std::uint32_t {
+    return (static_cast<std::uint32_t>(data[0]) << 24u) |
+           (static_cast<std::uint32_t>(data[1]) << 16u) |
+           (static_cast<std::uint32_t>(data[2]) << 8u) |
+           static_cast<std::uint32_t>(data[3]);
+  };
+  const auto WriteBe16Mapped = [](std::uint8_t* data, std::uint16_t value) {
+    data[0] = static_cast<std::uint8_t>((value >> 8u) & 0xFFu);
+    data[1] = static_cast<std::uint8_t>(value & 0xFFu);
+  };
+  const auto WriteBe32Mapped = [](std::uint8_t* data, std::uint32_t value) {
+    data[0] = static_cast<std::uint8_t>((value >> 24u) & 0xFFu);
+    data[1] = static_cast<std::uint8_t>((value >> 16u) & 0xFFu);
+    data[2] = static_cast<std::uint8_t>((value >> 8u) & 0xFFu);
+    data[3] = static_cast<std::uint8_t>(value & 0xFFu);
+  };
   const auto Read8 = [&](std::uint32_t address) -> std::uint8_t {
-    if (memory_.ContainsMappedRange(address, 1)) {
-      return memory_.Read8(address);
+    if (const std::uint8_t* memory_value = MappedPointer(address, 1)) {
+      return memory_value[0];
     }
     if (const std::uint32_t offset = LockedCacheOffset(address, 1);
         offset != kInvalidLockedCacheOffset) {
@@ -6891,8 +7406,8 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
     throw std::out_of_range("read8 outside mapped runtime space: address=" + Hex(address));
   };
   const auto Read16 = [&](std::uint32_t address) -> std::uint16_t {
-    if (memory_.ContainsMappedRange(address, 2)) {
-      return memory_.Read16(address);
+    if (const std::uint8_t* memory_value = MappedPointer(address, 2)) {
+      return ReadBe16Mapped(memory_value);
     }
     if (const std::uint32_t offset = LockedCacheOffset(address, 2);
         offset != kInvalidLockedCacheOffset) {
@@ -6919,12 +7434,13 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
     throw std::out_of_range("read16 outside mapped runtime space: address=" + Hex(address));
   };
   const auto Read32 = [&](std::uint32_t address) -> std::uint32_t {
-    if (memory_.ContainsMappedRange(address, 4)) {
-      const std::uint32_t value = memory_.Read32(address);
-      if (memory_.ContainsMem1Range(address, 4) && address == 0x80374758u && value == 0) {
+    bool is_mem1 = false;
+    if (const std::uint8_t* memory_data = MappedPointer(address, 4, &is_mem1)) {
+      const std::uint32_t memory_value = ReadBe32Mapped(memory_data);
+      if (is_mem1 && address == 0x80374758u && memory_value == 0) {
         return 0x80003040u;
       }
-      return value;
+      return memory_value;
     }
     if (const std::uint32_t offset = LockedCacheOffset(address, 4);
         offset != kInvalidLockedCacheOffset) {
@@ -6978,6 +7494,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
   std::uint32_t gx_frame_dump_count = 0;
   std::uint32_t gx_frame_fifo_dump_count = 0;
   std::uint32_t gx_frame_memory_dump_count = 0;
+  std::uint32_t gx_latest_frame_seen_count = 0;
   GxFifoState gx_fifo_state;
   GxFifoState gx_live_fifo_state;
   std::vector<std::uint8_t> gx_live_parse_bytes;
@@ -7014,16 +7531,45 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
     }
     return 0xFFFFFFFFu;
   };
+  MmioDevice* pi_interrupt_device = mmio_.Find(kPiInterruptCauseRegister);
+  const auto ReadPiRegister = [&](std::uint32_t address) -> std::uint32_t {
+    if (pi_interrupt_device == nullptr || address < pi_interrupt_device->base) {
+      return 0;
+    }
+    const std::uint32_t offset = address - pi_interrupt_device->base;
+    if (static_cast<std::uint64_t>(offset) + 4u > pi_interrupt_device->registers.size()) {
+      return 0;
+    }
+    const auto& registers = pi_interrupt_device->registers;
+    return (static_cast<std::uint32_t>(registers[offset]) << 24u) |
+           (static_cast<std::uint32_t>(registers[offset + 1u]) << 16u) |
+           (static_cast<std::uint32_t>(registers[offset + 2u]) << 8u) |
+           static_cast<std::uint32_t>(registers[offset + 3u]);
+  };
+  const auto WritePiRegister = [&](std::uint32_t address, std::uint32_t value) {
+    if (pi_interrupt_device == nullptr || address < pi_interrupt_device->base) {
+      return;
+    }
+    const std::uint32_t offset = address - pi_interrupt_device->base;
+    if (static_cast<std::uint64_t>(offset) + 4u > pi_interrupt_device->registers.size()) {
+      return;
+    }
+    auto& registers = pi_interrupt_device->registers;
+    registers[offset] = static_cast<std::uint8_t>((value >> 24u) & 0xFFu);
+    registers[offset + 1u] = static_cast<std::uint8_t>((value >> 16u) & 0xFFu);
+    registers[offset + 2u] = static_cast<std::uint8_t>((value >> 8u) & 0xFFu);
+    registers[offset + 3u] = static_cast<std::uint8_t>(value & 0xFFu);
+  };
   const auto RaiseProcessorInterrupt = [&](std::uint32_t mask) {
-    if (mmio_.Find(kPiInterruptCauseRegister) != nullptr) {
-      mmio_.Write32(kPiInterruptCauseRegister,
-                    mmio_.Read32(kPiInterruptCauseRegister) | mask);
+    if (pi_interrupt_device != nullptr) {
+      WritePiRegister(kPiInterruptCauseRegister,
+                      ReadPiRegister(kPiInterruptCauseRegister) | mask);
     }
   };
   const auto SetProcessorInterrupt = [&](std::uint32_t mask, bool set) {
-    if (mmio_.Find(kPiInterruptCauseRegister) != nullptr) {
-      const std::uint32_t cause = mmio_.Read32(kPiInterruptCauseRegister);
-      mmio_.Write32(kPiInterruptCauseRegister, set ? (cause | mask) : (cause & ~mask));
+    if (pi_interrupt_device != nullptr) {
+      const std::uint32_t cause = ReadPiRegister(kPiInterruptCauseRegister);
+      WritePiRegister(kPiInterruptCauseRegister, set ? (cause | mask) : (cause & ~mask));
     }
   };
   bool logged_exi_transfer_completion = false;
@@ -7032,7 +7578,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
   std::uint32_t exi_ipl_transfer_log_count = 0;
   bool seeded_strikers_sram_cache_for_card_mount = false;
   const auto UpdateExiInterruptCause = [&]() {
-    if (mmio_.Find(kPiInterruptCauseRegister) == nullptr) {
+    if (pi_interrupt_device == nullptr) {
       return;
     }
     bool pending = false;
@@ -7321,8 +7867,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
   };
   bool pe_finish_interrupt_pending = false;
   const auto UpdatePeInterruptCause = [&]() {
-    if (mmio_.Find(kPiInterruptCauseRegister) == nullptr ||
-        mmio_.Find(kPeControlRegister) == nullptr) {
+    if (pi_interrupt_device == nullptr || mmio_.Find(kPeControlRegister) == nullptr) {
       return;
     }
     const std::uint16_t control = ReadMmioRaw16(kPeControlRegister);
@@ -7354,8 +7899,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
            address == kViDisplayInterrupt2Register || address == kViDisplayInterrupt3Register;
   };
   const auto UpdateVideoInterruptCause = [&]() {
-    if (mmio_.Find(kPiInterruptCauseRegister) == nullptr ||
-        mmio_.Find(kViPreretraceRegister) == nullptr) {
+    if (pi_interrupt_device == nullptr || mmio_.Find(kViPreretraceRegister) == nullptr) {
       return;
     }
     bool pending = false;
@@ -7369,9 +7913,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
         break;
       }
     }
-    const std::uint32_t cause = mmio_.Read32(kPiInterruptCauseRegister);
-    mmio_.Write32(kPiInterruptCauseRegister,
-                  pending ? (cause | kPiInterruptCauseVi) : (cause & ~kPiInterruptCauseVi));
+    SetProcessorInterrupt(kPiInterruptCauseVi, pending);
   };
   const auto SignalVideoInterrupt = [&]() {
     bool signaled = false;
@@ -7390,8 +7932,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
     return signaled;
   };
   const auto UpdateDspInterruptCause = [&]() {
-    if (mmio_.Find(kPiInterruptCauseRegister) == nullptr ||
-        mmio_.Find(kDspControlRegister) == nullptr) {
+    if (pi_interrupt_device == nullptr || mmio_.Find(kDspControlRegister) == nullptr) {
       return;
     }
     const std::uint16_t control = ReadMmioRaw16(kDspControlRegister);
@@ -7615,6 +8156,72 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
     if (gx_fifo_bytes.empty()) {
       return;
     }
+    bool should_render_latest_frame = false;
+    if (!config_.gx_latest_frame_path.empty() &&
+        state.instructions >= config_.gx_frame_start_instruction) {
+      const std::uint32_t latest_stride =
+          std::max<std::uint32_t>(config_.gx_latest_frame_stride, 1u);
+      should_render_latest_frame = (gx_latest_frame_seen_count % latest_stride) == 0;
+      ++gx_latest_frame_seen_count;
+    }
+    const bool wants_frame_fifo_dump =
+        !config_.gx_frame_fifos_dir.empty() &&
+        state.instructions >= config_.gx_frame_start_instruction &&
+        gx_frame_fifo_dump_count < config_.gx_frame_dump_limit;
+    const bool wants_frame_memory_dump =
+        !config_.gx_frame_memory_dir.empty() &&
+        state.instructions >= config_.gx_frame_start_instruction &&
+        gx_frame_memory_dump_count < config_.gx_frame_dump_limit;
+    const bool wants_frame_preview =
+        !config_.gx_frames_dir.empty() &&
+        state.instructions >= config_.gx_frame_start_instruction &&
+        gx_frame_dump_count < config_.gx_frame_dump_limit;
+    const bool wants_stop_packet =
+        !config_.gx_fifo_dump_path.empty() || !config_.gx_wireframe_dump_path.empty();
+    const bool needs_full_frame_packet =
+        wants_frame_fifo_dump || wants_frame_memory_dump || wants_frame_preview ||
+        should_render_latest_frame || wants_stop_packet;
+    if (!needs_full_frame_packet) {
+      const std::uint32_t raw_frame_bytes =
+          static_cast<std::uint32_t>(gx_fifo_bytes.size());
+      UpdateGxStateFromFifo(gx_fifo_state, gx_fifo_bytes.data(), gx_fifo_bytes.size());
+      gx_fifo_bytes.clear();
+      gx_fifo_truncated = false;
+      if (gx_frame_boundary_count < 8) {
+        Log("captured native GX frame FIFO boundary bytes=" +
+            Hex(raw_frame_bytes) + " skipped_preview=1");
+      }
+      if (state.gpr[13] != 0) {
+        ServiceViRetrace("GX frame boundary");
+        if (!logged_gx_frame_retrace_tick) {
+          Log("ticked VI retrace count from GX frame boundary");
+          logged_gx_frame_retrace_tick = true;
+        }
+        const std::uint32_t gx_done_address = state.gpr[13] - 0x4968u;
+        if (memory_.ContainsMappedRange(gx_done_address, 1)) {
+          memory_.Write8(gx_done_address, 1);
+          SignalPeFinishInterrupt();
+          ++gx_draw_done_signal_count;
+          if (!logged_gx_draw_done_signal) {
+            Log("signaled GX draw-done from native GX frame boundary");
+            logged_gx_draw_done_signal = true;
+          }
+        }
+      }
+      if (strikers_pad0_transition_latch != 0 &&
+          (strikers_pad0_transition_latch & Pad0State().buttons) == 0) {
+        if (strikers_pad0_transition_latch_log_count < 24u) {
+          Log("cleared released Strikers pad0 transition latch at GX frame boundary buttons=" +
+              Hex(strikers_pad0_transition_latch) +
+              " frame=" + Hex(gx_frame_boundary_count) +
+              " instructions=" + std::to_string(state.instructions));
+        }
+        ++strikers_pad0_transition_latch_log_count;
+        strikers_pad0_transition_latch = 0;
+      }
+      ++gx_frame_boundary_count;
+      return;
+    }
     last_gx_frame_bytes =
         GxFifoWithPreamble(gx_fifo_state, gx_fifo_bytes, last_gx_frame_preamble_bytes);
     last_gx_frame_truncated = gx_fifo_truncated;
@@ -7718,8 +8325,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
         gx_frame_dump_count = config_.gx_frame_dump_limit;
       }
     }
-    if (!config_.gx_latest_frame_path.empty() && last_gx_frame_primitives != 0 &&
-        state.instructions >= config_.gx_frame_start_instruction) {
+    if (should_render_latest_frame && last_gx_frame_primitives != 0) {
       try {
         const auto latest_path = std::filesystem::path(config_.gx_latest_frame_path);
         if (latest_path.has_parent_path()) {
@@ -8050,10 +8656,10 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
   };
   const auto Write8 = [&](std::uint32_t address, std::uint8_t value) {
     TraceWatchedWrite(address, value, 8);
-    if (memory_.ContainsMappedRange(address, 1)) {
+    if (std::uint8_t* memory_data = MappedPointer(address, 1)) {
       TraceStrikersStaticWrite(address, value, 8, "write");
       CaptureCpMemoryFifo(address, value, 8);
-      memory_.Write8(address, value);
+      memory_data[0] = value;
       return;
     }
     if (const std::uint32_t offset = LockedCacheOffset(address, 1);
@@ -8097,10 +8703,10 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
   };
   const auto Write16 = [&](std::uint32_t address, std::uint16_t value) {
     TraceWatchedWrite(address, value, 16);
-    if (memory_.ContainsMappedRange(address, 2)) {
+    if (std::uint8_t* memory_data = MappedPointer(address, 2)) {
       TraceStrikersStaticWrite(address, value, 16, "write");
       CaptureCpMemoryFifo(address, value, 16);
-      memory_.Write16(address, value);
+      WriteBe16Mapped(memory_data, value);
       return;
     }
     if (const std::uint32_t offset = LockedCacheOffset(address, 2);
@@ -8202,10 +8808,10 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
   };
   const auto Write32 = [&](std::uint32_t address, std::uint32_t value) {
     TraceWatchedWrite(address, value, 32);
-    if (memory_.ContainsMappedRange(address, 4)) {
+    if (std::uint8_t* memory_data = MappedPointer(address, 4)) {
       TraceStrikersStaticWrite(address, value, 32, "write");
       CaptureCpMemoryFifo(address, value, 32);
-      memory_.Write32(address, value);
+      WriteBe32Mapped(memory_data, value);
       return;
     }
     if (const std::uint32_t offset = LockedCacheOffset(address, 4);
@@ -8248,11 +8854,11 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
         return;
       }
       if (address == kPiInterruptCauseRegister) {
-        mmio_.Write32(address, mmio_.Read32(address) & ~value);
+        WritePiRegister(address, ReadPiRegister(address) & ~value);
         return;
       }
       if (address == kPiInterruptMaskRegister) {
-        mmio_.Write32(address, value);
+        WritePiRegister(address, value);
         return;
       }
       if (address == kPiFifoBaseRegister || address == kPiFifoEndRegister ||
@@ -8492,6 +9098,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
     }
   };
   std::uint32_t last_executed_pc = 0;
+  const bool diagnostic_events = config_.diagnostic_events;
   std::unordered_map<std::uint32_t, std::uint32_t> sampled_pcs;
   std::unordered_map<std::uint32_t, std::uint32_t> watch_pc_hits;
   bool logged_dvd_low_read_failure = false;
@@ -8511,6 +9118,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
   std::uint32_t strikers_alloc_watch_count = 0;
   constexpr std::uint32_t kStrikersOverflowAllocStart = kAramVirtualStart + 0x00A00000u;
   std::uint32_t strikers_overflow_alloc_cursor = kStrikersOverflowAllocStart;
+  std::vector<StrikersOverflowFreeBlock> strikers_overflow_free_blocks;
   std::uint32_t strikers_overflow_alloc_count = 0;
   std::uint32_t strikers_overflow_free_count = 0;
   std::uint32_t strikers_invalid_free_count = 0;
@@ -8586,9 +9194,25 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
   std::uint32_t math_hle_count = 0;
   std::uint32_t string_hle_count = 0;
   std::uint32_t strikers_debug_fill_hle_count = 0;
+  std::uint32_t strikers_simple_space_hle_count = 0;
+  std::uint32_t strikers_simple_space_callback_count = 0;
+  std::uint32_t strikers_simple_space_fallback_count = 0;
   std::uint32_t external_interrupt_delivery_count = 0;
+  struct StrikersSimpleSpaceContext {
+    bool collide2 = false;
+    std::uint32_t resume_pc = 0;
+    std::uint32_t space = 0;
+    std::uint32_t data = 0;
+    std::uint32_t callback = 0;
+    std::uint32_t g1 = 0;
+    std::uint32_t g2 = 0;
+    std::uint32_t target_geom = 0;
+    std::uint64_t pairs_tested = 0;
+  };
+  std::vector<StrikersSimpleSpaceContext> strikers_simple_space_stack;
   std::vector<HleReturn> hle_return_stack;
   std::deque<BranchTraceEntry> branch_trace;
+  const bool branch_trace_enabled = config_.branch_trace;
   const auto LooksLikeStrikersDataPointer = [&](std::uint32_t address,
                                                 std::size_t byte_count) {
     if ((address & 3u) != 0) {
@@ -8714,6 +9338,9 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
     return true;
   };
   const auto NoteBranch = [&](std::uint32_t from, std::uint32_t to, const char* kind) {
+    if (!branch_trace_enabled) {
+      return;
+    }
     const BranchTraceEntry entry{kind, from, to, state.lr, state.ctr};
     if (!branch_trace.empty() && SameBranchTraceEntry(branch_trace.back(), entry)) {
       return;
@@ -8771,6 +9398,239 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
     const std::uint32_t target = state.lr & ~3u;
     NoteBranch(pc, target, kind);
     state.pc = target;
+  };
+  const auto TryHleStrikersSimpleSpaceLoop = [&](std::uint32_t pc) -> bool {
+    constexpr std::uint32_t kCollide2LoopPc = 0x80216494u;
+    constexpr std::uint32_t kCollideLoopPc = 0x80216618u;
+    constexpr std::uint32_t kDefaultAabbTest = 0x80215138u;
+    constexpr std::uint32_t kGeomFlags = 0x04u;
+    constexpr std::uint32_t kGeomBody = 0x0Cu;
+    constexpr std::uint32_t kGeomNext = 0x1Cu;
+    constexpr std::uint32_t kGeomAabb = 0x28u;
+    constexpr std::uint32_t kGeomCategoryBits = 0x40u;
+    constexpr std::uint32_t kGeomCollideBits = 0x44u;
+    constexpr std::uint32_t kGeomClass = 0x48u;
+    constexpr std::uint32_t kSpaceFirst = 0x50u;
+    constexpr std::uint32_t kSpaceLockCount = 0x60u;
+    constexpr std::uint32_t kGeomEnabled = 0x08u;
+    constexpr std::uint32_t kContinuationMarker = 0x53434F4Cu; // "SCOL"
+
+    if (pc != kCollideLoopPc && pc != kCollide2LoopPc) {
+      return false;
+    }
+
+    const auto Finish = [&](StrikersSimpleSpaceContext& context,
+                            const char* branch_kind) -> bool {
+      if (!memory_.ContainsMappedRange(context.space + kSpaceLockCount, 4u) ||
+          !memory_.ContainsMappedRange(state.gpr[1], 0x28u)) {
+        return false;
+      }
+      const std::uint32_t lock_count = Read32(context.space + kSpaceLockCount);
+      Write32(context.space + kSpaceLockCount, lock_count == 0 ? 0 : lock_count - 1u);
+      for (std::uint32_t reg = 26; reg <= 31; ++reg) {
+        state.gpr[reg] = Read32(state.gpr[1] + 8u + (reg - 26u) * 4u);
+      }
+      const std::uint32_t saved_lr = Read32(state.gpr[1] + 0x24u);
+      state.gpr[0] = saved_lr;
+      state.lr = saved_lr;
+      state.gpr[1] += 0x20u;
+      const std::uint32_t target = state.lr & ~3u;
+      if (strikers_simple_space_hle_count < 12u) {
+        Log(std::string("completed Strikers ODE simple-space loop HLE ") +
+            (context.collide2 ? "collide2" : "collide") +
+            " space=" + Hex(context.space) +
+            " pairs=" + std::to_string(context.pairs_tested) +
+            " callbacks=" + std::to_string(context.callbacks));
+      }
+      ++strikers_simple_space_hle_count;
+      NoteBranch(context.resume_pc, target, branch_kind);
+      state.pc = target;
+      strikers_simple_space_stack.pop_back();
+      return true;
+    };
+
+    const auto GeomLooksMapped = [&](std::uint32_t geom) {
+      return LooksLikeStrikersDataPointer(geom, kGeomClass + 4u);
+    };
+    const auto GeomEnabled = [&](std::uint32_t geom) {
+      return (Read32(geom + kGeomFlags) & kGeomEnabled) != 0;
+    };
+    const auto GeomAabbDefault = [&](std::uint32_t geom, std::string& reason) {
+      if (!GeomLooksMapped(geom)) {
+        reason = "bad-geom";
+        return false;
+      }
+      const std::uint32_t klass = Read32(geom + kGeomClass);
+      if (!LooksLikeStrikersDataPointer(klass + 0x10u, 4u)) {
+        reason = "bad-class";
+        return false;
+      }
+      const std::uint32_t aabb_test = Read32(klass + 0x10u);
+      if (aabb_test != kDefaultAabbTest) {
+        reason = "custom-aabbtest-" + Hex(aabb_test);
+        return false;
+      }
+      return true;
+    };
+    const auto SpaceUsesDefaultAabbTests =
+        [&](std::uint32_t space, std::uint32_t target_geom,
+            bool collide2, std::string& reason) {
+          if (!LooksLikeStrikersDataPointer(space + kSpaceFirst, 4u) ||
+              !memory_.ContainsMappedRange(state.gpr[1], 0x28u)) {
+            reason = "bad-space";
+            return false;
+          }
+          if (!memory_.ContainsMem1Range(state.lr & ~3u, 4u)) {
+            reason = "bad-return";
+            return false;
+          }
+          if (collide2 && !GeomAabbDefault(target_geom, reason)) {
+            reason = "target-" + reason;
+            return false;
+          }
+          std::set<std::uint32_t> visited;
+          for (std::uint32_t geom = Read32(space + kSpaceFirst);
+               geom != 0;
+               geom = Read32(geom + kGeomNext)) {
+            if (!GeomLooksMapped(geom)) {
+              reason = "bad-list-geom";
+              return false;
+            }
+            if (!visited.insert(geom).second) {
+              reason = "cycle";
+              return false;
+            }
+            if (visited.size() > 4096u) {
+              reason = "too-many-geoms";
+              return false;
+            }
+            if (GeomEnabled(geom) && !GeomAabbDefault(geom, reason)) {
+              return false;
+            }
+          }
+          return true;
+        };
+    const auto AabbOverlap = [&](std::uint32_t lhs, std::uint32_t rhs) {
+      return !(ReadGuestFloat(lhs + kGeomAabb + 0u) >
+                   ReadGuestFloat(rhs + kGeomAabb + 4u) ||
+               ReadGuestFloat(lhs + kGeomAabb + 4u) <
+                   ReadGuestFloat(rhs + kGeomAabb + 0u) ||
+               ReadGuestFloat(lhs + kGeomAabb + 8u) >
+                   ReadGuestFloat(rhs + kGeomAabb + 12u) ||
+               ReadGuestFloat(lhs + kGeomAabb + 12u) <
+                   ReadGuestFloat(rhs + kGeomAabb + 8u) ||
+               ReadGuestFloat(lhs + kGeomAabb + 16u) >
+                   ReadGuestFloat(rhs + kGeomAabb + 20u) ||
+               ReadGuestFloat(lhs + kGeomAabb + 20u) <
+                   ReadGuestFloat(rhs + kGeomAabb + 16u));
+    };
+    const auto PairShouldCallback = [&](std::uint32_t lhs, std::uint32_t rhs) {
+      if (!GeomLooksMapped(lhs) || !GeomLooksMapped(rhs) ||
+          !GeomEnabled(lhs) || !GeomEnabled(rhs)) {
+        return false;
+      }
+      const std::uint32_t lhs_body = Read32(lhs + kGeomBody);
+      const std::uint32_t rhs_body = Read32(rhs + kGeomBody);
+      if (lhs_body == rhs_body && lhs_body != 0) {
+        return false;
+      }
+      const std::uint32_t lhs_category = Read32(lhs + kGeomCategoryBits);
+      const std::uint32_t lhs_collide = Read32(lhs + kGeomCollideBits);
+      const std::uint32_t rhs_category = Read32(rhs + kGeomCategoryBits);
+      const std::uint32_t rhs_collide = Read32(rhs + kGeomCollideBits);
+      if (((lhs_category & rhs_collide) | (rhs_category & lhs_collide)) == 0) {
+        return false;
+      }
+      return AabbOverlap(lhs, rhs);
+    };
+    const bool continuing =
+        !strikers_simple_space_stack.empty() &&
+        strikers_simple_space_stack.back().resume_pc == pc &&
+        state.gpr[0] == kContinuationMarker;
+    if (!continuing) {
+      const bool collide2 = pc == kCollide2LoopPc;
+      const std::uint32_t space = state.gpr[27];
+      const std::uint32_t data = state.gpr[28];
+      const std::uint32_t callback = collide2 ? state.gpr[30] : state.gpr[29];
+      const std::uint32_t target_geom = collide2 ? state.gpr[29] : 0;
+      std::string reason;
+      if (callback == 0 || !memory_.ContainsMem1Range(callback, 4u) ||
+          !SpaceUsesDefaultAabbTests(space, target_geom, collide2, reason)) {
+        if (strikers_simple_space_fallback_count < 8u) {
+          Log(std::string("kept guest Strikers ODE simple-space loop ") +
+              (collide2 ? "collide2" : "collide") +
+              " reason=" +
+              (callback == 0 ? "null-callback"
+                             : !memory_.ContainsMem1Range(callback, 4u) ? "bad-callback"
+                                                                        : reason) +
+              " space=" + Hex(space));
+        }
+        ++strikers_simple_space_fallback_count;
+        return false;
+      }
+      strikers_simple_space_stack.push_back(
+          StrikersSimpleSpaceContext{collide2, pc, space, data, callback,
+                                     Read32(space + kSpaceFirst), 0,
+                                     target_geom, 0, 0});
+      if (strikers_simple_space_hle_count < 12u) {
+        Log(std::string("starting Strikers ODE simple-space loop HLE ") +
+            (collide2 ? "collide2" : "collide") +
+            " space=" + Hex(space) +
+            " callback=" + Hex(callback));
+      }
+    }
+
+    StrikersSimpleSpaceContext& context = strikers_simple_space_stack.back();
+    if (context.collide2) {
+      while (context.g1 != 0) {
+        const std::uint32_t lhs = context.g1;
+        context.g1 = Read32(lhs + kGeomNext);
+        ++context.pairs_tested;
+        if (PairShouldCallback(lhs, context.target_geom)) {
+          if (strikers_simple_space_callback_count < 12u) {
+            Log(std::string("reverted guest Strikers ODE simple-space loop HLE ") +
+                "collide2 callback=" + Hex(context.callback) +
+                " pair=" + Hex(lhs) + "," + Hex(context.target_geom) +
+                " space=" + Hex(context.space));
+          }
+          ++strikers_simple_space_callback_count;
+          strikers_simple_space_stack.pop_back();
+          return false;
+        }
+      }
+      return Finish(context, "hle-strikers-simplespace2");
+    }
+
+    while (context.g1 != 0) {
+      if (!GeomLooksMapped(context.g1)) {
+        return Finish(context, "hle-strikers-simplespace-guard");
+      }
+      if (context.g2 == 0) {
+        if (!GeomEnabled(context.g1)) {
+          context.g1 = Read32(context.g1 + kGeomNext);
+          continue;
+        }
+        context.g2 = Read32(context.g1 + kGeomNext);
+      }
+      while (context.g2 != 0) {
+        const std::uint32_t rhs = context.g2;
+        context.g2 = Read32(rhs + kGeomNext);
+        ++context.pairs_tested;
+        if (PairShouldCallback(context.g1, rhs)) {
+          if (strikers_simple_space_callback_count < 12u) {
+            Log(std::string("reverted guest Strikers ODE simple-space loop HLE ") +
+                "callback=" + Hex(context.callback) +
+                " pair=" + Hex(context.g1) + "," + Hex(rhs) +
+                " space=" + Hex(context.space));
+          }
+          ++strikers_simple_space_callback_count;
+          strikers_simple_space_stack.pop_back();
+          return false;
+        }
+      }
+      context.g1 = Read32(context.g1 + kGeomNext);
+    }
+    return Finish(context, "hle-strikers-simplespace");
   };
   const auto LogMatrixHle = [&](std::uint32_t pc, const char* name) {
     if (matrix_hle_count < 16) {
@@ -9636,6 +10496,25 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
     requested = std::max<std::uint32_t>(requested, 0x0Cu);
     alignment = std::max<std::uint32_t>(alignment, 4u);
     const std::uint32_t mask = alignment - 1u;
+    for (std::size_t i = 0; i < strikers_overflow_free_blocks.size(); ++i) {
+      const StrikersOverflowFreeBlock block = strikers_overflow_free_blocks[i];
+      if (block.size < requested || (block.payload & mask) != 0 ||
+          !memory_.ContainsMappedRange(block.payload, requested) ||
+          !memory_.ContainsMappedRange(block.payload - 4u, 4)) {
+        continue;
+      }
+      strikers_overflow_free_blocks[i] = strikers_overflow_free_blocks.back();
+      strikers_overflow_free_blocks.pop_back();
+      Write32(block.payload - 4u, block.size);
+      memory_.Fill(block.payload, 0, requested);
+      if (strikers_overflow_alloc_count < 16) {
+        Log("reused Strikers overflow allocation size=" + Hex(requested) +
+            " block_size=" + Hex(block.size) + " align=" + Hex(alignment) +
+            " ptr=" + Hex(block.payload));
+      }
+      ++strikers_overflow_alloc_count;
+      return block.payload;
+    }
     std::uint32_t payload = (strikers_overflow_alloc_cursor + 4u + mask) & ~mask;
     if (!memory_.ContainsMappedRange(payload, requested) ||
         !memory_.ContainsMappedRange(payload - 4u, 4)) {
@@ -9653,7 +10532,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
   };
   const auto LogStrikersSceneUpdateProbe = [&](const char* phase,
                                                std::uint32_t& log_count) {
-    if (log_count >= 96u) {
+    if (!diagnostic_events || log_count >= 96u) {
       return;
     }
     const std::uint32_t node = state.gpr[30];
@@ -9698,7 +10577,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
   const auto LogStrikersSceneRenderProbe = [&](const char* phase,
                                                std::uint32_t scene,
                                                std::uint32_t& log_count) {
-    if (log_count >= 96u) {
+    if (!diagnostic_events || log_count >= 96u) {
       return;
     }
     std::ostringstream out;
@@ -9737,7 +10616,8 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
   };
   const auto LogStrikersAfterMenuPc = [&](const char* phase,
                                           std::uint32_t& log_count) {
-    if (strikers_main_menu_scene_created_count == 0u || log_count >= 96u) {
+    if (!diagnostic_events || strikers_main_menu_scene_created_count == 0u ||
+        log_count >= 96u) {
       return;
     }
     std::ostringstream out;
@@ -9770,7 +10650,8 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
   };
   const auto LogStrikersImageRenderStep = [&](const char* phase,
                                               std::uint32_t& log_count) {
-    if (strikers_main_menu_scene_created_count == 0u || log_count >= 128u) {
+    if (!diagnostic_events || strikers_main_menu_scene_created_count == 0u ||
+        log_count >= 128u) {
       return;
     }
     const std::uint32_t image = state.gpr[26];
@@ -9850,7 +10731,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
   const auto LogStrikersSceneQueueProbe = [&](const char* phase,
                                               std::uint32_t entry,
                                               std::uint32_t handler) {
-    if (strikers_scene_queue_log_count >= 128u) {
+    if (!diagnostic_events || strikers_scene_queue_log_count >= 128u) {
       return;
     }
     std::ostringstream out;
@@ -10216,11 +11097,10 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
     }
     if (kDeliverProcessorExternalInterrupts &&
         (state.msr & kPpcMsrExternalInterruptEnable) != 0 &&
-        mmio_.Find(kPiInterruptCauseRegister) != nullptr &&
-        mmio_.Find(kPiInterruptMaskRegister) != nullptr) {
+        pi_interrupt_device != nullptr) {
       const std::uint32_t pending_interrupts =
-          mmio_.Read32(kPiInterruptCauseRegister) &
-          mmio_.Read32(kPiInterruptMaskRegister) &
+          ReadPiRegister(kPiInterruptCauseRegister) &
+          ReadPiRegister(kPiInterruptMaskRegister) &
           kPiExternallyDeliveredInterrupts;
       if (pending_interrupts != 0) {
         const std::uint32_t return_pc = state.pc;
@@ -10245,14 +11125,19 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
                       RegisterSummary(state) + BranchSummary(branch_trace);
       break;
     }
-    if (!memory_.ContainsMem1Range(state.pc, 4)) {
+    const std::uint32_t pc = state.pc;
+    std::uint32_t word = 0;
+    bool instruction_is_mem1 = false;
+    if (const std::uint8_t* instruction_data = MappedPointer(pc, 4, &instruction_is_mem1);
+        instruction_data == nullptr || !instruction_is_mem1) {
       result.ok = false;
       result.stopped = true;
       result.reason = "program counter left MEM1 at " + Hex(state.pc) + RegisterSummary(state);
       break;
+    } else {
+      word = ReadBe32Mapped(instruction_data);
     }
 
-    const std::uint32_t pc = state.pc;
     last_executed_pc = pc;
     if (is_strikers_image && pc == 0x801B57ACu && state.gpr[13] != 0) {
       const std::uint32_t frame_buffer_size_address = state.gpr[13] - 0x50ACu;
@@ -10340,7 +11225,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
         continue;
       }
     }
-    if (TryHleStrikersAreAllScenesValidAfterNoCard()) {
+    if (is_strikers_image && pc == 0x8020DEB4u && TryHleStrikersAreAllScenesValidAfterNoCard()) {
       continue;
     }
     if (!config_.watch_pcs.empty() &&
@@ -10398,29 +11283,36 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
         Log(out.str());
       }
     }
-    if ((state.instructions & 0x3FFu) == 0) {
+    if (is_strikers_image && TryHleStrikersSimpleSpaceLoop(pc)) {
+      continue;
+    }
+    if (diagnostic_events && (state.instructions & 0x3FFu) == 0) {
       ++sampled_pcs[pc];
     }
-    if (is_strikers_image && pc == 0x8020D8D0u) {
+    if (diagnostic_events && is_strikers_image && pc == 0x8020D8D0u) {
       LogStrikersSceneQueueProbe("queue-pop-call", 0, 0);
     }
-    if (is_strikers_image && pc == 0x8020DA78u) {
+    if (diagnostic_events && is_strikers_image && pc == 0x8020DA78u) {
       LogStrikersSceneQueueProbe("queue-push-call", 0, state.gpr[4]);
     }
-    if (is_strikers_image && pc == 0x8020DBE0u && memory_.ContainsMappedRange(state.gpr[4], 0x0Cu)) {
+    if (diagnostic_events && is_strikers_image && pc == 0x8020DBE0u &&
+        memory_.ContainsMappedRange(state.gpr[4], 0x0Cu)) {
       LogStrikersSceneQueueProbe("process-entry", state.gpr[4], Read32(state.gpr[4] + 4u));
     }
-    if (is_strikers_image && pc == 0x8020DCB8u && memory_.ContainsMappedRange(state.gpr[26], 0x1Cu)) {
+    if (diagnostic_events && is_strikers_image && pc == 0x8020DCB8u &&
+        memory_.ContainsMappedRange(state.gpr[26], 0x1Cu)) {
       LogStrikersSceneQueueProbe("push-attached", 0, state.gpr[26]);
     }
-    if (is_strikers_image && pc == 0x8020DD30u && memory_.ContainsMappedRange(state.gpr[27], 8u)) {
+    if (diagnostic_events && is_strikers_image && pc == 0x8020DD30u &&
+        memory_.ContainsMappedRange(state.gpr[27], 8u)) {
       LogStrikersSceneQueueProbe("pop-match", state.gpr[27], Read32(state.gpr[27] + 4u));
     }
-    if (is_strikers_image && pc == 0x8020DD88u && memory_.ContainsMappedRange(state.gpr[27], 8u)) {
+    if (diagnostic_events && is_strikers_image && pc == 0x8020DD88u &&
+        memory_.ContainsMappedRange(state.gpr[27], 8u)) {
       LogStrikersSceneQueueProbe("pop-finished", state.gpr[27], Read32(state.gpr[27] + 4u));
     }
     if (is_strikers_image && pc == 0x800AA498u) {
-      if (strikers_main_menu_scene_created_count < 8u) {
+      if (diagnostic_events && strikers_main_menu_scene_created_count < 8u) {
         Log("observed Strikers main-menu scene creation object=" + Hex(state.gpr[3]) +
             " scene_arg=" + Hex(state.gpr[4]) +
             " lr=" + Hex(state.lr) +
@@ -10430,23 +11322,26 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
     }
     if (is_strikers_image && pc == 0x8020D68Cu) {
       ActivateStrikersMainMenuAfterNoCard();
-      LogStrikersSceneUpdateProbe("candidate", strikers_scene_update_candidate_log_count);
-      if (strikers_main_menu_scene_created_count != 0u) {
+      if (diagnostic_events) {
+        LogStrikersSceneUpdateProbe("candidate", strikers_scene_update_candidate_log_count);
+      }
+      if (diagnostic_events && strikers_main_menu_scene_created_count != 0u) {
         LogStrikersSceneUpdateProbe("post-mainmenu-candidate",
                                     strikers_scene_update_after_menu_log_count);
       }
     }
-    if (is_strikers_image && pc == 0x8020D69Cu) {
+    if (diagnostic_events && is_strikers_image && pc == 0x8020D69Cu) {
       LogStrikersSceneUpdateProbe("skip-check", strikers_scene_update_skip_log_count);
     }
-    if (is_strikers_image && (pc == 0x8020D6A8u || pc == 0x8020D6B4u)) {
+    if (diagnostic_events && is_strikers_image && (pc == 0x8020D6A8u || pc == 0x8020D6B4u)) {
       LogStrikersSceneUpdateProbe("dispatch", strikers_scene_update_dispatch_log_count);
       if (strikers_main_menu_scene_created_count != 0u) {
         LogStrikersSceneUpdateProbe("post-mainmenu-dispatch",
                                     strikers_scene_update_after_menu_log_count);
       }
     }
-    if (is_strikers_image && pc == 0x8020D7A8u && memory_.ContainsMappedRange(state.gpr[31] + 0x1Cu, 4u)) {
+    if (diagnostic_events && is_strikers_image && pc == 0x8020D7A8u &&
+        memory_.ContainsMappedRange(state.gpr[31] + 0x1Cu, 4u)) {
       const std::uint32_t scene = Read32(state.gpr[31] + 0x1Cu);
       LogStrikersSceneRenderProbe("topmost-candidate", scene, strikers_scene_render_top_log_count);
       if (strikers_main_menu_scene_created_count != 0u) {
@@ -10454,7 +11349,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
                                     strikers_scene_render_after_menu_log_count);
       }
     }
-    if (is_strikers_image && pc == 0x8020D86Cu) {
+    if (diagnostic_events && is_strikers_image && pc == 0x8020D86Cu) {
       LogStrikersSceneRenderProbe("list-candidate", state.gpr[25],
                                   strikers_scene_render_list_log_count);
       if (strikers_main_menu_scene_created_count != 0u) {
@@ -10462,34 +11357,31 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
                                     strikers_scene_render_after_menu_log_count);
       }
     }
-    if (is_strikers_image &&
-        (pc == 0x8020A7B0u || pc == 0x8020AC00u || pc == 0x8020A288u ||
+    if (diagnostic_events && is_strikers_image && (pc == 0x8020A7B0u || pc == 0x8020AC00u || pc == 0x8020A288u ||
          pc == 0x8020A644u)) {
       LogStrikersAfterMenuPc("frontend-render", strikers_fe_render_after_menu_log_count);
     }
-    if (is_strikers_image &&
-        (pc == 0x8020A2B8u || pc == 0x8020A334u || pc == 0x8020A504u ||
+    if (diagnostic_events && is_strikers_image && (pc == 0x8020A2B8u || pc == 0x8020A334u || pc == 0x8020A504u ||
          pc == 0x8020A590u)) {
       LogStrikersImageRenderStep("image-path", strikers_image_render_after_menu_log_count);
     }
-    if (is_strikers_image && (pc == 0x801D793Cu || pc == 0x801D8300u)) {
+    if (diagnostic_events && is_strikers_image && (pc == 0x801D793Cu || pc == 0x801D8300u)) {
       LogStrikersAfterMenuPc("gl-attach", strikers_gl_attach_after_menu_log_count);
     }
-    if (is_strikers_image && pc == 0x801DEB20u) {
+    if (diagnostic_events && is_strikers_image && pc == 0x801DEB20u) {
       LogStrikersAfterMenuPc("gl-view-attach", strikers_gl_view_attach_after_menu_log_count);
     }
-    if (is_strikers_image && pc == 0x801BA038u) {
+    if (diagnostic_events && is_strikers_image && pc == 0x801BA038u) {
       LogStrikersAfterMenuPc("glx-draw-packet", strikers_glx_draw_after_menu_log_count);
     }
-    if (is_strikers_image &&
-        (pc == 0x801D7448u || pc == 0x801D74A0u || pc == 0x801B4754u ||
+    if (diagnostic_events && is_strikers_image && (pc == 0x801D7448u || pc == 0x801D74A0u || pc == 0x801B4754u ||
          pc == 0x801BA038u || pc == 0x801BF42Cu)) {
       LogStrikersAfterMenuPc("gl-frame", strikers_gl_frame_after_menu_log_count);
     }
-    if (is_strikers_image && pc == 0x801D9E28u) {
+    if (diagnostic_events && is_strikers_image && pc == 0x801D9E28u) {
       LogStrikersAfterMenuPc("gl-clear", strikers_gl_clear_after_menu_log_count);
     }
-    if (is_strikers_image && pc == 0x8020C26Cu &&
+    if (diagnostic_events && is_strikers_image && pc == 0x8020C26Cu &&
         strikers_fe_resource_queue_log_count < 96u) {
       std::ostringstream out;
       out << "observed Strikers FE resource queue"
@@ -10507,7 +11399,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
       Log(out.str());
       ++strikers_fe_resource_queue_log_count;
     }
-    if (is_strikers_image && pc == 0x8020BBE4u &&
+    if (diagnostic_events && is_strikers_image && pc == 0x8020BBE4u &&
         strikers_fe_resource_update_log_count < 128u &&
         memory_.ContainsMappedRange(state.gpr[3] + 0x0Cu, 4u)) {
       const std::uint32_t pending = Read32(state.gpr[3] + 8u);
@@ -10537,7 +11429,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
         const std::uint32_t pending_hash = Read32(pending_resource + 0x0Cu);
         const std::uint8_t pending_ready = Read8(pending_resource + 0x10u);
         const std::uint32_t pending_handle = Read32(pending_resource + 0x14u);
-        if (strikers_fe_texture_cache_log_count < 48u) {
+        if (diagnostic_events && strikers_fe_texture_cache_log_count < 48u) {
           std::ostringstream out;
           out << "observed Strikers FE texture cache copy"
               << " cached=" << Hex(cached_resource)
@@ -10568,7 +11460,7 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
         }
       }
     }
-    if (is_strikers_image && pc == 0x8020BDDCu) {
+    if (diagnostic_events && is_strikers_image && pc == 0x8020BDDCu) {
       const std::uint32_t resource = state.gpr[5];
       std::ostringstream out;
       out << "observed Strikers FE texture load-complete"
@@ -11491,8 +12383,26 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
     }
     if (is_strikers_image && pc == 0x801CDC80u && state.gpr[4] >= kStrikersOverflowAllocStart &&
         state.gpr[4] < strikers_overflow_alloc_cursor) {
+      std::uint32_t size = 0;
+      if (memory_.ContainsMappedRange(state.gpr[4] - 4u, 4)) {
+        size = Read32(state.gpr[4] - 4u);
+      }
+      if (size != 0 && memory_.ContainsMappedRange(state.gpr[4], size)) {
+        bool duplicate = false;
+        for (const StrikersOverflowFreeBlock& block : strikers_overflow_free_blocks) {
+          if (block.payload == state.gpr[4]) {
+            duplicate = true;
+            break;
+          }
+        }
+        if (!duplicate) {
+          strikers_overflow_free_blocks.push_back(
+              StrikersOverflowFreeBlock{state.gpr[4], size});
+        }
+      }
       if (strikers_overflow_free_count < 16) {
-        Log("ignored Strikers overflow free ptr=" + Hex(state.gpr[4]));
+        Log("recycled Strikers overflow free ptr=" + Hex(state.gpr[4]) +
+            " size=" + Hex(size));
       }
       ++strikers_overflow_free_count;
       state.gpr[3] = 0;
@@ -11544,8 +12454,11 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
     }
     if (is_strikers_image && pc == 0x801D20C4u) {
       const std::uint32_t aram_end = kAramVirtualStart + config_.aram_size;
-      const std::uint32_t remaining =
+      std::uint32_t remaining =
           strikers_overflow_alloc_cursor < aram_end ? aram_end - strikers_overflow_alloc_cursor : 0;
+      for (const StrikersOverflowFreeBlock& block : strikers_overflow_free_blocks) {
+        remaining = std::max(remaining, block.size);
+      }
       state.gpr[3] = remaining & ~0x1Fu;
       if (strikers_virtual_largest_block_hle_count < 12) {
         Log("completed Strikers virtual largest-block HLE remaining=" +
@@ -12549,7 +13462,6 @@ ExecutionResult Runtime::ExecuteEntrypoint(const ImageDefinition& image, std::ui
       ReturnFromNativeHle(pc, insensitive ? "hle-nl-stricmp" : "hle-nl-strcmp");
       continue;
     }
-    const std::uint32_t word = Read32(pc);
     const std::uint32_t opcode = word >> 26;
     state.pc = pc + 4;
     state.opcode = word;

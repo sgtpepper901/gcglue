@@ -152,6 +152,8 @@ inline gcglue::RuntimeConfig DefaultRuntimeConfig() {{
   config.aram_size = {runtime["aram_size"]}u;
   config.headless = {headless};
   config.memory_card_slot_a = {memory_card_slot_a};
+  config.gx_fifo_capture_limit = {runtime["gx_fifo_capture_limit"]}u;
+  config.gx_latest_frame_stride = {runtime["gx_latest_frame_stride"]}u;
   return config;
 }}
 

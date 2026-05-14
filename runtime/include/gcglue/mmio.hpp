@@ -7,8 +7,17 @@
 
 namespace gcglue {
 
+enum class MmioDeviceKind {
+  Generic,
+  Cp,
+  Pe,
+  Dsp,
+  Exi,
+};
+
 struct MmioDevice {
   std::string name;
+  MmioDeviceKind kind = MmioDeviceKind::Generic;
   std::uint32_t base;
   std::uint32_t size;
   std::vector<std::uint8_t> registers;

@@ -42,6 +42,10 @@ python3 -m gcglue execute {config_arg} --no-codegen --max-steps 1000000
 python3 -m gcglue play {config_arg} --no-codegen
 ```
 
+Branch history recording is off by default in native runs so live play is not
+slowed by diagnostic bookkeeping. Add `--branch-trace` to `execute`, `play`, or
+`replay-gx` when debugging a stop path that needs the compact branch summary.
+
 `gcglue play` starts the native runner plus a local frame viewer and controller
 surface at `http://127.0.0.1:8765` by default. Keyboard controls are arrow keys
 for D-pad/stick, `Space`/`Enter`/`Z` for A, `X`/`Backspace` for B, `A` for X,
@@ -54,7 +58,8 @@ session is visually changing, plus write count/rate for repeated redraws.
 
 Runtime defaults in `[runtime]` are generated into
 `generated/imports.hpp::DefaultRuntimeConfig()`, so rerun `codegen` after
-changing `mem1_size`, `aram_size`, `headless`, or `memory_card_slot_a`.
+changing `mem1_size`, `aram_size`, `headless`, `memory_card_slot_a`,
+`gx_fifo_capture_limit`, or `gx_latest_frame_stride`.
 
 Captured GX sidecars can be replayed without a full boot:
 

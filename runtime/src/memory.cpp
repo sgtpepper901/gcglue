@@ -197,6 +197,72 @@ std::uint64_t Memory::Read64(std::uint32_t address) const {
   throw std::out_of_range(RangeMessage("memory read64", address, 8));
 }
 
+bool Memory::TryRead8(std::uint32_t address, std::uint8_t& out, bool* is_mem1) const {
+  if (auto offset = Mem1Offset(address, 1)) {
+    out = mem1_[*offset];
+    if (is_mem1 != nullptr) {
+      *is_mem1 = true;
+    }
+    return true;
+  }
+  if (auto offset = AramOffset(address, 1)) {
+    out = aram_[*offset];
+    if (is_mem1 != nullptr) {
+      *is_mem1 = false;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool Memory::TryRead16(std::uint32_t address, std::uint16_t& out, bool* is_mem1) const {
+  if (auto offset = Mem1Offset(address, 2)) {
+    const std::uint8_t* data = mem1_.data() + *offset;
+    out = static_cast<std::uint16_t>((static_cast<std::uint16_t>(data[0]) << 8u) |
+                                     static_cast<std::uint16_t>(data[1]));
+    if (is_mem1 != nullptr) {
+      *is_mem1 = true;
+    }
+    return true;
+  }
+  if (auto offset = AramOffset(address, 2)) {
+    const std::uint8_t* data = aram_.data() + *offset;
+    out = static_cast<std::uint16_t>((static_cast<std::uint16_t>(data[0]) << 8u) |
+                                     static_cast<std::uint16_t>(data[1]));
+    if (is_mem1 != nullptr) {
+      *is_mem1 = false;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool Memory::TryRead32(std::uint32_t address, std::uint32_t& out, bool* is_mem1) const {
+  if (auto offset = Mem1Offset(address, 4)) {
+    const std::uint8_t* data = mem1_.data() + *offset;
+    out = (static_cast<std::uint32_t>(data[0]) << 24u) |
+          (static_cast<std::uint32_t>(data[1]) << 16u) |
+          (static_cast<std::uint32_t>(data[2]) << 8u) |
+          static_cast<std::uint32_t>(data[3]);
+    if (is_mem1 != nullptr) {
+      *is_mem1 = true;
+    }
+    return true;
+  }
+  if (auto offset = AramOffset(address, 4)) {
+    const std::uint8_t* data = aram_.data() + *offset;
+    out = (static_cast<std::uint32_t>(data[0]) << 24u) |
+          (static_cast<std::uint32_t>(data[1]) << 16u) |
+          (static_cast<std::uint32_t>(data[2]) << 8u) |
+          static_cast<std::uint32_t>(data[3]);
+    if (is_mem1 != nullptr) {
+      *is_mem1 = false;
+    }
+    return true;
+  }
+  return false;
+}
+
 void Memory::Write8(std::uint32_t address, std::uint8_t value) {
   ByteRef(address) = value;
 }

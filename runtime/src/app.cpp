@@ -137,6 +137,7 @@ int GCApp::Run(int argc, char** argv) {
   std::string replay_gx_fifo_path;
   std::string replay_gx_background_path;
   bool replay_gx_force_wire = false;
+  bool replay_gx_fast_preview = false;
   std::uint64_t max_steps = 250000;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
@@ -146,6 +147,8 @@ int GCApp::Run(int argc, char** argv) {
       event_log = true;
     } else if (arg == "--trace-mmio") {
       trace_mmio = true;
+    } else if (arg == "--branch-trace") {
+      config_.branch_trace = true;
     } else if (arg.rfind("--dump-gx-fifo=", 0) == 0) {
       config_.gx_fifo_dump_path = std::string(arg.substr(15));
     } else if (arg.rfind("--replay-gx-fifo=", 0) == 0) {
@@ -154,6 +157,8 @@ int GCApp::Run(int argc, char** argv) {
       replay_gx_background_path = std::string(arg.substr(23));
     } else if (arg == "--replay-gx-wire") {
       replay_gx_force_wire = true;
+    } else if (arg == "--replay-gx-fast-preview") {
+      replay_gx_fast_preview = true;
     } else if (arg.rfind("--dump-gx-wireframe=", 0) == 0) {
       config_.gx_wireframe_dump_path = std::string(arg.substr(20));
     } else if (arg.rfind("--dump-gx-frames=", 0) == 0) {
@@ -177,6 +182,9 @@ int GCApp::Run(int argc, char** argv) {
     } else if (arg.rfind("--gx-fifo-limit=", 0) == 0) {
       config_.gx_fifo_capture_limit = static_cast<std::uint32_t>(
           std::strtoul(std::string(arg.substr(16)).c_str(), nullptr, 0));
+    } else if (arg.rfind("--gx-latest-frame-stride=", 0) == 0) {
+      config_.gx_latest_frame_stride = static_cast<std::uint32_t>(
+          std::strtoul(std::string(arg.substr(25)).c_str(), nullptr, 0));
     } else if (arg == "--gx-dump-all") {
       config_.gx_fifo_dump_all = true;
     } else if (arg.rfind("--pad0-buttons=", 0) == 0) {
@@ -223,6 +231,8 @@ int GCApp::Run(int argc, char** argv) {
   try {
     OnPreSetup(config_);
     config_.trace_mmio = config_.trace_mmio || trace_mmio;
+    config_.collect_events = event_log;
+    config_.diagnostic_events = event_log;
     Runtime runtime(config_);
     runtime.RegisterDefaultDevices();
     OnPostSetup(runtime);
@@ -264,7 +274,8 @@ int GCApp::Run(int argc, char** argv) {
         }
       }
       const bool ok = runtime.RenderGxFifoPreview(
-          fifo, config_.gx_wireframe_dump_path, replay_background_argb, replay_gx_force_wire);
+          fifo, config_.gx_wireframe_dump_path, replay_background_argb,
+          replay_gx_force_wire, replay_gx_fast_preview, config_.gx_textures_dir);
       print_events(runtime);
       std::cout << "GCGlue GX FIFO replay " << (ok ? "succeeded" : "failed")
                 << ": input=" << replay_gx_fifo_path
