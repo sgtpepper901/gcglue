@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>GCGlue</title>
+    <meta
+      name="description"
+      content="GCGlue is a GameCube recompilation SDK/runtime/tooling layer for native iteration workflows."
+    >
+    <link rel="stylesheet" href="assets/gcglue.css">
+  </head>
+  <body>
+    <header class="hero">
+      <nav class="topbar" aria-label="Primary">
+        <a class="brand" href="#">GCGlue</a>
+        <div class="navlinks">
+          <a href="#workflow">Workflow</a>
+          <a href="#runtime">Runtime</a>
+          <a href="#verify">Verification</a>
+          <a href="#start">Start</a>
+        </div>
+      </nav>
+
+      <div class="hero-content">
+        <p class="eyebrow">GameCube recompilation runtime</p>
+        <h1>GCGlue</h1>
+        <p class="lede">
+          A ReXGlue-style SDK surface for GameCube projects: inspect discs,
+          validate DOLs, generate native app scaffolds, run runtime probes, and
+          iterate toward playable native output.
+        </p>
+        <div class="actions" aria-label="Page actions">
+          <a class="button primary" href="#start">Start workflow</a>
+          <a class="button secondary" href="#verify">View proof gates</a>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section class="signal-band" aria-label="Project signals">
+        <div class="signal">
+          <strong>Native app shape</strong>
+          <span>Generated C++ host, imports, manifests, and runtime defaults.</span>
+        </div>
+        <div class="signal">
+          <strong>Real GameCube surfaces</strong>
+          <span>MEM1, ARAM, PI, DI, EXI, SI, DSP, VI, PE, CP, and GX FIFO paths.</span>
+        </div>
+        <div class="signal">
+          <strong>Measured iteration</strong>
+          <span>Status JSON, live pad input, frame hashes, sidecars, and replay.</span>
+        </div>
+      </section>
+
+      <section id="workflow" class="section">
+        <div class="section-heading">
+          <p class="eyebrow">Pipeline</p>
+          <h2>From owned disc image to native run loop</h2>
+        </div>
+        <div class="workflow-grid">
+          <article>
+            <span>01</span>
+            <h3>Inspect</h3>
+            <p>Read GameCube disc metadata, DOL headers, sections, BSS ranges, hashes, and entrypoints.</p>
+          </article>
+          <article>
+            <span>02</span>
+            <h3>Validate</h3>
+            <p>Catch bad ranges, malformed runtime config, overlap mistakes, and unsafe generated inputs early.</p>
+          </article>
+          <article>
+            <span>03</span>
+            <h3>Generate</h3>
+            <p>Create the app scaffold, imports, image metadata, CMake surface, manifest, and runtime defaults.</p>
+          </article>
+          <article>
+            <span>04</span>
+            <h3>Execute</h3>
+            <p>Run guest PowerPC code in the generated native host with device services and diagnostic hooks.</p>
+          </article>
+          <article>
+            <span>05</span>
+            <h3>Play</h3>
+            <p>Use the browser control surface for live pad input, frame polling, runner health, and visual evidence.</p>
+          </article>
+          <article>
+            <span>06</span>
+            <h3>Replay</h3>
+            <p>Render captured GX FIFO and memory sidecars without booting the whole title again.</p>
+          </article>
+        </div>
+      </section>
+
+      <section id="runtime" class="section runtime-band">
+        <div class="section-heading">
+          <p class="eyebrow">Runtime</p>
+          <h2>Built for hardware-shaped iteration</h2>
+        </div>
+        <div class="runtime-grid">
+          <article class="runtime-panel">
+            <h3>Device-backed progress</h3>
+            <p>
+              Runtime services model the GameCube surfaces the generated app actually touches,
+              including memory-card EXI, DVD callbacks, processor interrupts, VI retrace,
+              PE finish, and GX draw-done signaling.
+            </p>
+          </article>
+          <article class="runtime-panel">
+            <h3>Live native feedback</h3>
+            <p>
+              The play surface tracks runner PID, pad state, runtime log size, latest-frame
+              SHA-256, frame age, visual change rate, and write rate so stale output is visible.
+            </p>
+          </article>
+          <article class="runtime-panel">
+            <h3>Replayable graphics evidence</h3>
+            <p>
+              GX frame sidecars and matching memory snapshots make renderer work repeatable,
+              reviewable, and faster than full boot-to-scene probes.
+            </p>
+          </article>
+        </div>
+      </section>
+
+      <section id="verify" class="section proof-band">
+        <div class="proof-copy">
+          <p class="eyebrow">Verification</p>
+          <h2>Truthful gates, not proxy wins</h2>
+          <p>
+            GCGlue treats build success as one signal, not the finish line. A native run is
+            measured by what the generated host actually reaches: guest instruction progress,
+            device callbacks, frame sidecars, input response, latest-frame freshness, hashes,
+            and replay equivalence.
+          </p>
+        </div>
+        <div class="proof-list">
+          <div>
+            <strong>Current Strikers path</strong>
+            <span>Boots through frontend flow and reaches active match scenes in the native host.</span>
+          </div>
+          <div>
+            <strong>Known open gate</strong>
+            <span>Real-time playability and frame-perfect rendering still require deeper runtime speed and renderer work.</span>
+          </div>
+          <div>
+            <strong>Current rule</strong>
+            <span>If a metric is noisy, partial, or proxy-only, it stays marked as incomplete.</span>
+          </div>
+        </div>
+      </section>
+
+      <section id="start" class="section start-band">
+        <div class="section-heading">
+          <p class="eyebrow">Commands</p>
+          <h2>Native iteration surface</h2>
+        </div>
+        <div class="command-grid">
+          <pre><code>python3 -m gcglue validate path/to/gcglue.toml</code></pre>
+          <pre><code>python3 -m gcglue iterate path/to/gcglue.toml</code></pre>
+          <pre><code>python3 -m gcglue execute path/to/gcglue.toml --no-codegen</code></pre>
+          <pre><code>python3 -m gcglue play path/to/gcglue.toml --no-codegen</code></pre>
+          <pre><code>python3 -m gcglue replay-gx path/to/gcglue.toml frame.gxfifo.bin --memory frame.gcmem.bin --output replay.ppm</code></pre>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span>GCGlue</span>
+      <span>GameCube recompilation workflows with native runtime evidence.</span>
+    </footer>
+  </body>
+</html>

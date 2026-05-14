@@ -1,0 +1,24 @@
+.DS_Store
+.tools/
+__pycache__/
+*.pyc
+
+# Local verification and generated build products
+build/
+**/build/
+.pytest_cache/
+
+# Do not publish game images, extracted title workspaces, or local emulator bundles.
+*.iso
+*.nkit.iso
+*.gcm
+*.rvz
+*.zip
+Super Mario Strikers/
+MLB SlugFest 2003/
+tools/
+scripts/play-strikers-dolphin.sh
+
+# Local working notes for Codex sessions.
+AGENTS.md
+PLANS.md

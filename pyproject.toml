@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gcglue"
+version = "0.1.0"
+description = "GameCube recompilation workflow SDK, runtime scaffolding, validators, and generated app tooling."
+requires-python = ">=3.9"
+readme = "README.md"
+license = {text = "MIT"}
+
+[project.scripts]
+gcglue = "gcglue.cli:main"
+
+[tool.setuptools]
+packages = ["gcglue"]

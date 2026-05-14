@@ -1,0 +1,20 @@
+# gcglue project configuration
+
+[app]
+name = "Sample App"
+namespace = "sample_app"
+
+[input]
+path = "assets/sample.dol"
+format = "auto"
+
+[codegen]
+output_dir = "generated"
+embed_image = true
+discover_functions = true
+strict_alignment = true
+
+[runtime]
+mem1_size = 25165824
+aram_size = 16777216
+headless = true

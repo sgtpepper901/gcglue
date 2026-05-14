@@ -1,0 +1,62 @@
+{
+  "app_root": "/Users/nik/Documents/New project 9/examples/sample-app",
+  "bss_zero_ranges": [
+    {
+      "address": 2147496256,
+      "end_address": 2147496288,
+      "size": 32
+    }
+  ],
+  "config": "/Users/nik/Documents/New project 9/examples/sample-app/gcglue.toml",
+  "fst_size": 0,
+  "function_discovery": "strict",
+  "functions": [
+    {
+      "address": 2147496192,
+      "flags": [
+        "entry",
+        "prologue"
+      ],
+      "name": "entry"
+    }
+  ],
+  "image": {
+    "bss_address": 2147496256,
+    "bss_end": 2147496288,
+    "bss_size": 32,
+    "entrypoint": 2147496192,
+    "format": "dol",
+    "raw_size": 320,
+    "sections": [
+      {
+        "address": 2147496192,
+        "end_address": 2147496224,
+        "file_offset": 256,
+        "index": 0,
+        "kind": "text",
+        "name": "text0",
+        "sha256": "86521f62be6db3b9e2e741fc3af1035d8e7f2201522deae680cd98615e6add3c",
+        "size": 32
+      },
+      {
+        "address": 2147496224,
+        "end_address": 2147496256,
+        "file_offset": 288,
+        "index": 0,
+        "kind": "data",
+        "name": "data0",
+        "sha256": "c8870e3c487a4fe3a9e25a144cc961a23ade6454931102bfb776a74e75c159e4",
+        "size": 32
+      }
+    ],
+    "sha256": "8296fa9180405be250d9c02a41229c17e6cd1c630a97a05f236fb1e22df18c69",
+    "source": "/Users/nik/Documents/New project 9/examples/sample-app/assets/sample.dol"
+  },
+  "input_format": "dol",
+  "runtime": {
+    "aram_size": 16777216,
+    "headless": true,
+    "mem1_size": 25165824
+  },
+  "tool": "gcglue"
+}
